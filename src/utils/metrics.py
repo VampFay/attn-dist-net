@@ -181,6 +181,19 @@ def calculate_aji_plus(gt_instances: np.ndarray, pred_instances: np.ndarray) -> 
     return _aji_plus_from_overlaps(*overlaps)
 
 
+def _match_instances(iou: np.ndarray, match_iou: float) -> list[tuple[int, int]]:
+    """Return optimal one-to-one matches strictly exceeding ``match_iou``."""
+    if not iou.size:
+        return []
+    eligible_iou = np.where(iou > match_iou, iou, 0.0)
+    rows, columns = linear_sum_assignment(-eligible_iou)
+    return [
+        (int(row), int(column))
+        for row, column in zip(rows, columns, strict=True)
+        if iou[row, column] > match_iou
+    ]
+
+
 def calculate_instance_metrics(
     gt_instances: np.ndarray, pred_instances: np.ndarray, match_iou: float = 0.5
 ) -> InstanceMetrics:
@@ -191,12 +204,8 @@ def calculate_instance_metrics(
     )
     if not len(true_areas) and not len(pred_areas):
         return InstanceMetrics(1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
-    rows, columns = linear_sum_assignment(-iou) if iou.size else (np.array([]), np.array([]))
-    matched_ious = [
-        iou[row, column]
-        for row, column in zip(rows, columns, strict=True)
-        if iou[row, column] > match_iou
-    ]
+    accepted = _match_instances(iou, match_iou)
+    matched_ious = [float(iou[row, column]) for row, column in accepted]
     true_positive = len(matched_ious)
     false_positive = len(pred_areas) - true_positive
     false_negative = len(true_areas) - true_positive
@@ -232,12 +241,7 @@ def calculate_clinical_instance_metrics(
     intersections, unions, true_areas, pred_areas, iou = _overlap_table(truth, prediction)
     true_ids = [int(value) for value in np.unique(truth) if value > 0]
     pred_ids = [int(value) for value in np.unique(prediction) if value > 0]
-    rows, columns = linear_sum_assignment(-iou) if iou.size else (np.array([]), np.array([]))
-    accepted = [
-        (int(row), int(column))
-        for row, column in zip(rows, columns, strict=True)
-        if iou[row, column] > match_iou
-    ]
+    accepted = _match_instances(iou, match_iou)
     accepted_rows = {row for row, _ in accepted}
     accepted_columns = {column for _, column in accepted}
     matches = [

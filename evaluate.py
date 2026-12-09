@@ -5,17 +5,13 @@ import csv
 import hashlib
 import json
 import platform
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
 
 import numpy as np
-import torch
-from tqdm import tqdm
 
-from src.config import Config, select_device
-from src.inference import AttnDistInference, PostprocessConfig
-from src.training.data import official_fold_split
 from src.utils.metrics import calculate_clinical_instance_metrics, calculate_metrics
 
 
@@ -34,6 +30,28 @@ def bootstrap_interval(values: list[float], seed: int, samples: int = 2000) -> t
     generator = np.random.default_rng(seed)
     means = generator.choice(array, size=(samples, len(array)), replace=True).mean(axis=1)
     return float(np.percentile(means, 2.5)), float(np.percentile(means, 97.5))
+
+
+def summarize_metric_rows(
+    rows: Sequence[Mapping[str, float | int | None]],
+    seed: int,
+    samples: int = 2000,
+) -> dict[str, dict[str, float | tuple[float, float] | None]]:
+    if not rows:
+        return {}
+    metric_names = [name for name in rows[0] if name != "index"]
+    summary: dict[str, dict[str, float | tuple[float, float] | None]] = {}
+    for name in metric_names:
+        values = [float(value) for row in rows if (value := row[name]) is not None]
+        if not values:
+            summary[name] = {"mean": None, "std": None, "ci95": None}
+            continue
+        summary[name] = {
+            "mean": float(np.mean(values)),
+            "std": float(np.std(values)),
+            "ci95": bootstrap_interval(values, seed, samples=samples),
+        }
+    return summary
 
 
 def parse_args() -> argparse.Namespace:
@@ -56,6 +74,13 @@ def main() -> None:
     args = parse_args()
     if args.limit is not None and args.limit < 1:
         raise ValueError("--limit must be a positive integer")
+
+    import torch
+    from tqdm import tqdm
+
+    from src.config import Config, select_device
+    from src.inference import AttnDistInference, PostprocessConfig
+    from src.training.data import official_fold_split
     config = Config()
     images = np.load(config.data_dir / "images.npy", mmap_mode="r")
     instances = np.load(config.data_dir / "instances.npy", mmap_mode="r")
@@ -81,7 +106,7 @@ def main() -> None:
         if args.peak_window_size is None
         else args.peak_window_size,
     )
-    rows: list[dict[str, float | int]] = []
+    rows: list[dict[str, float | int | None]] = []
     for index in tqdm(test_ids, desc="test evaluation"):
         result = engine.predict_full(
             images[index],
@@ -103,7 +128,6 @@ def main() -> None:
         writer = csv.DictWriter(stream, fieldnames=rows[0].keys())
         writer.writeheader()
         writer.writerows(rows)
-    metric_names = [name for name in rows[0] if name != "index"]
     summary = {
         "evaluation_scope": "official_test_fold" if args.limit is None else "smoke_test_subset",
         "created_at": datetime.now(UTC).isoformat(),
@@ -128,14 +152,7 @@ def main() -> None:
             "torch": torch.__version__,
             "device": str(engine.device),
         },
-        "metrics": {
-            name: {
-                "mean": float(np.mean([float(row[name]) for row in rows])),
-                "std": float(np.std([float(row[name]) for row in rows])),
-                "ci95": bootstrap_interval([float(row[name]) for row in rows], config.seed),
-            }
-            for name in metric_names
-        },
+        "metrics": summarize_metric_rows(rows, config.seed),
     }
     (args.output / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(json.dumps(summary, indent=2))

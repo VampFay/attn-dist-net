@@ -3,8 +3,10 @@ import pytest
 from scipy.optimize import linear_sum_assignment
 
 from src.utils.metrics import (
+    _match_instances,
     calculate_aji,
     calculate_aji_plus,
+    calculate_clinical_instance_metrics,
     calculate_instance_metrics,
     calculate_metrics,
 )
@@ -63,9 +65,11 @@ def brute_force_instance_scores(
     )
     aji = float(aji_intersection / aji_union) if aji_union else 1.0
 
+    eligible_iou = np.where(iou > match_iou, iou, 0.0)
+    match_rows, match_columns = linear_sum_assignment(-eligible_iou) if iou.size else ([], [])
     matches = [
         iou[row, column]
-        for row, column in zip(rows, columns, strict=True)
+        for row, column in zip(match_rows, match_columns, strict=True)
         if iou[row, column] > match_iou
     ]
     true_positive = len(matches)
@@ -168,3 +172,39 @@ def test_instance_metrics_reject_invalid_inputs() -> None:
         calculate_instance_metrics(np.zeros((2, 2)), np.zeros((3, 3)))
     with pytest.raises(ValueError, match="match_iou"):
         calculate_instance_metrics(np.zeros((2, 2)), np.zeros((2, 2)), match_iou=0)
+
+
+def test_instance_matching_thresholds_before_hungarian_assignment() -> None:
+    assert _match_instances(np.array([[0.5038, 0.33], [0.33, 0.0]]), 0.5) == [(0, 0)]
+
+    truth = np.zeros((10, 15), dtype=np.int32)
+    prediction = np.zeros_like(truth)
+    truth.ravel()[:67] = 1
+    prediction.ravel()[:67] = 1
+    truth.ravel()[67:100] = 1
+    prediction.ravel()[67:100] = 2
+    truth.ravel()[100:133] = 2
+    prediction.ravel()[100:133] = 1
+
+    expected_iou = 67 / 133
+    instance_result = calculate_instance_metrics(truth, prediction, match_iou=0.5)
+    clinical_result, _ = calculate_clinical_instance_metrics(truth, prediction, match_iou=0.5)
+    expected = brute_force_instance_scores(truth, prediction, match_iou=0.5)
+
+    assert instance_result.detection_f1 == pytest.approx(0.5)
+    assert instance_result.segmentation_quality == pytest.approx(expected_iou)
+    assert instance_result.recognition_quality == pytest.approx(0.5)
+    assert instance_result.pq == pytest.approx(0.5 * expected_iou)
+    assert clinical_result.true_positive == 1
+    assert clinical_result.false_positive == 1
+    assert clinical_result.false_negative == 1
+    assert clinical_result.detection_f1 == pytest.approx(0.5)
+    assert clinical_result.pq == pytest.approx(0.5 * expected_iou)
+    assert (
+        instance_result.aji,
+        instance_result.aji_plus,
+        instance_result.pq,
+        instance_result.detection_f1,
+        instance_result.segmentation_quality,
+        instance_result.recognition_quality,
+    ) == pytest.approx(expected)

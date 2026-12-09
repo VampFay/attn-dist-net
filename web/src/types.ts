@@ -11,18 +11,18 @@ export interface HealthStatus {
   status: 'ready' | 'setup_required' | 'invalid_checkpoint' | 'configuration_error';
   ready: boolean;
   operating_mode: 'research' | 'controlled' | 'invalid';
-  release_id: string | null;
+  release_id?: string | null;
   device: 'CPU' | 'CUDA' | 'MPS';
-  checkpoint: string | null;
-  checkpoint_sha256: string | null;
-  postprocessing: {
+  checkpoint?: string | null;
+  checkpoint_sha256?: string | null;
+  postprocessing?: {
     mask_threshold: number;
     peak_threshold: number;
     min_size: number;
     gaussian_sigma: number;
     peak_window_size: number;
   } | null;
-  detail: string | null;
+  detail?: string | null;
 }
 
 export interface NucleusMeasurement {
@@ -92,8 +92,14 @@ export interface AnalysisOptions {
   minSize: number;
 }
 
+export interface ControlledCredentials {
+  bearerToken: string;
+  actorId: string;
+}
+
 export interface AnalysisRequest {
   caseId: string;
   file: File;
   options: AnalysisOptions;
+  credentials?: ControlledCredentials;
 }

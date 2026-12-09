@@ -57,7 +57,11 @@ export default function App() {
     sourceUrlRef.current = nextSourceUrl;
     controllerRef.current = controller;
     setSourceUrl(nextSourceUrl);
-    setRequest(nextRequest);
+    setRequest({
+      caseId: nextRequest.caseId,
+      file: nextRequest.file,
+      options: nextRequest.options,
+    });
     setResult(null);
     setAnalysisError(null);
     setAppState('processing');
@@ -69,6 +73,7 @@ export default function App() {
         nextRequest.options,
         health?.operating_mode ?? 'invalid',
         controller.signal,
+        nextRequest.credentials,
       );
       if (controller.signal.aborted) return;
       setResult(nextResult);

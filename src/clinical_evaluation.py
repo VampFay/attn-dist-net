@@ -145,7 +145,7 @@ def validate_evidence_rows(rows: Sequence[Mapping[str, Any]]) -> None:
 def _patient_groups(rows: Sequence[Mapping[str, Any]]) -> dict[str, list[Mapping[str, Any]]]:
     groups: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
     for row in rows:
-        groups[str(row["patient_id"])].append(row)
+        groups[str(row["patient_id"]).strip()].append(row)
     return groups
 
 
@@ -225,13 +225,19 @@ def _clustered_rows(
         lambda: defaultdict(list)
     )
     for row in rows:
-        site_patients[str(row["site_id"])][str(row["patient_id"])].append(row)
+        site_id = str(row["site_id"]).strip()
+        patient_id = str(row["patient_id"]).strip()
+        site_patients[site_id][patient_id].append(row)
     sampled: list[Mapping[str, Any]] = []
+    draw_index = 0
     for patients in site_patients.values():
         identifiers = sorted(patients)
         chosen = generator.choice(identifiers, size=len(identifiers), replace=True)
         for identifier in chosen:
-            sampled.extend(patients[str(identifier)])
+            boot_patient_id = f"{identifier}__boot_{draw_index}"
+            for row in patients[str(identifier)]:
+                sampled.append({**row, "patient_id": boot_patient_id})
+            draw_index += 1
     return sampled
 
 

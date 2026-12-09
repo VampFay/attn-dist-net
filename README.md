@@ -1,8 +1,14 @@
 # Attn-Dist-Net
 
-Attention-guided foreground and distance-map learning for nuclei instance segmentation in
-H&E histopathology patches. This repository is a Semester 6 research project by Fayaz Saju,
-Aurora Sabu Rangan, and Alan Joseph.
+[![CI](https://github.com/VampFay/attn-dist-net/actions/workflows/quality.yml/badge.svg)](https://github.com/VampFay/attn-dist-net/actions/workflows/quality.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Python 3.11 | 3.12](https://img.shields.io/badge/Python-3.11%20%7C%203.12-3776AB.svg)](pyproject.toml)
+[![Tests: 150](https://img.shields.io/badge/Tests-150%20passed-brightgreen.svg)](tests/)
+[![Container: Distroless 65532:65532](https://img.shields.io/badge/Container-Distroless%2065532%3A65532-2496ED.svg)](Dockerfile)
+[![Security: CodeQL | Trivy | CycloneDX SBOM](https://img.shields.io/badge/Security-CodeQL%20%7C%20Trivy%20%7C%20CycloneDX%20SBOM-0A7BBB.svg)](SECURITY.md)
+
+Attention-guided foreground and normalized distance-map learning for nuclei instance segmentation in
+H&E histopathology patches.
 
 > Research use only. This software is not a medical device and must not be used for diagnosis,
 > treatment, or patient-management decisions.
@@ -169,6 +175,10 @@ src/            model, training, inference, metrics, reporting
 scripts/        pinned dataset preparation and validation
 tests/          deterministic unit and API tests
 ```
+
+## Contributors
+
+Fayaz Saju Muhammed, Aurora Sabu Rangan, and Alan Joseph.
 
 ## License
 

@@ -65,6 +65,7 @@ export function DashboardView({result, sourceUrl, caseId, fileName, health, onRe
   const [zoom, setZoom] = useState(1);
   const [rotation, setRotation] = useState(0);
   const [dimensions, setDimensions] = useState('');
+  const [showMobileSettings, setShowMobileSettings] = useState(false);
 
   const views = useMemo(
     () => result.images.tta_disagreement
@@ -82,7 +83,65 @@ export function DashboardView({result, sourceUrl, caseId, fileName, health, onRe
   return (
     <motion.div initial={{opacity: 0}} animate={{opacity: 1}} className="h-full w-full overflow-y-auto bg-[#090a0c] text-zinc-300 xl:overflow-hidden">
       <div className="flex min-h-full flex-col xl:h-full xl:flex-row xl:overflow-hidden">
-        <aside className="hidden w-[250px] shrink-0 flex-col border-r border-white/10 bg-[#121317] p-4 md:flex md:min-h-[620px] xl:overflow-y-auto">
+        <div className="border-b border-white/10 bg-[#121317] p-3 md:hidden">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="min-w-0 truncate font-mono text-[11px] font-bold text-zinc-300">{caseId}</span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                aria-expanded={showMobileSettings}
+                aria-controls="mobile-analysis-settings"
+                onClick={() => setShowMobileSettings((open) => !open)}
+                className={cn(
+                  'inline-flex items-center gap-1.5 rounded border px-2.5 py-1.5 text-[10px] font-bold uppercase transition-colors',
+                  showMobileSettings ? 'border-blue-500/50 bg-blue-600/20 text-blue-300' : 'border-white/10 bg-[#1c1d22] text-zinc-300 hover:text-white',
+                )}
+              >
+                <Settings className="h-3.5 w-3.5" />
+                Settings
+              </button>
+              <button
+                type="button"
+                onClick={onReset}
+                className="rounded border border-white/15 bg-white/5 px-2.5 py-1.5 text-[10px] font-bold uppercase text-zinc-200 hover:bg-white/10 hover:text-white"
+              >
+                Close analysis
+              </button>
+            </div>
+          </div>
+
+          <div className="mt-2.5 flex flex-wrap gap-1.5" role="group" aria-label="Analysis view selector">
+            {views.map(({id, label, icon: Icon}) => (
+              <button
+                key={id}
+                type="button"
+                aria-pressed={activeView === id}
+                onClick={() => setActiveView(id)}
+                className={cn(
+                  'inline-flex items-center gap-1.5 rounded border px-2.5 py-1.5 text-[10px] font-bold uppercase transition-colors',
+                  activeView === id ? 'border-blue-500/50 bg-blue-600/20 text-blue-300' : 'border-white/10 bg-[#1c1d22] text-zinc-400 hover:bg-[#25262c] hover:text-white',
+                )}
+              >
+                <Icon className="h-3.5 w-3.5" />
+                {label}
+              </button>
+            ))}
+          </div>
+
+          {showMobileSettings && (
+            <div id="mobile-analysis-settings" className="mt-3 rounded-md border border-white/10 bg-black/30 p-3 font-mono text-[10px] text-zinc-400">
+              <div className="mb-2 text-[10px] font-sans font-bold uppercase text-zinc-500">Inference settings</div>
+              <div className="grid grid-cols-2 gap-x-4 gap-y-1.5">
+                <div className="flex justify-between gap-2"><span>MASK</span><strong className="text-zinc-200">{result.settings.mask_threshold}</strong></div>
+                <div className="flex justify-between gap-2"><span>PEAK</span><strong className="text-zinc-200">{result.settings.peak_threshold}</strong></div>
+                <div className="flex justify-between gap-2"><span>MIN AREA</span><strong className="text-zinc-200">{result.settings.min_size} px^2</strong></div>
+                <div className="flex justify-between gap-2"><span>TTA</span><strong className="text-zinc-200">{result.settings.use_tta ? 'ON' : 'OFF'}</strong></div>
+              </div>
+            </div>
+          )}
+        </div>
+
+        <aside className="order-3 flex w-full shrink-0 flex-col border-t border-white/10 bg-[#121317] p-4 md:order-none md:border-b md:border-t-0 xl:w-[250px] xl:min-h-[620px] xl:border-b-0 xl:border-r xl:overflow-y-auto">
           <section>
             <h2 className="mb-2 text-[10px] font-bold uppercase text-zinc-500">Analysis information</h2>
             <dl className="space-y-2 rounded-md border border-white/5 bg-[#1c1d22] p-3 font-mono text-[11px]">
@@ -98,7 +157,7 @@ export function DashboardView({result, sourceUrl, caseId, fileName, health, onRe
             <div className="mb-2 flex items-center justify-between"><h2 className="text-[10px] font-bold uppercase text-zinc-500">Layer toolbox</h2><Settings className="h-3 w-3 text-zinc-600" /></div>
             <div className="space-y-1.5">
               {views.map(({id, label, icon: Icon}) => (
-                <button key={id} type="button" onClick={() => setActiveView(id)} className={cn('flex w-full items-center rounded border px-3 py-2 text-left transition-colors', activeView === id ? 'border-blue-500/50 bg-blue-600/20 text-blue-400' : 'border-white/10 bg-[#1c1d22] text-zinc-400 hover:bg-[#25262c] hover:text-white')}><Icon className="mr-3 h-4 w-4" /><span className="text-[11px] font-bold uppercase">{label}</span></button>
+                <button key={id} type="button" aria-pressed={activeView === id} onClick={() => setActiveView(id)} className={cn('flex w-full items-center rounded border px-3 py-2 text-left transition-colors', activeView === id ? 'border-blue-500/50 bg-blue-600/20 text-blue-400' : 'border-white/10 bg-[#1c1d22] text-zinc-400 hover:bg-[#25262c] hover:text-white')}><Icon className="mr-3 h-4 w-4" /><span className="text-[11px] font-bold uppercase">{label}</span></button>
               ))}
             </div>
           </section>
@@ -110,37 +169,42 @@ export function DashboardView({result, sourceUrl, caseId, fileName, health, onRe
             </ol>
           </section>
 
-          <section className="mt-5 rounded-md border border-white/5 bg-black/20 p-3 font-mono text-[9px] text-zinc-500">
-            <div className="flex justify-between"><span>MASK THRESHOLD</span><strong className="text-zinc-300">{result.settings.mask_threshold}</strong></div>
-            <div className="mt-2 flex justify-between"><span>PEAK THRESHOLD</span><strong className="text-zinc-300">{result.settings.peak_threshold}</strong></div>
-            <div className="mt-2 flex justify-between"><span>MIN AREA</span><strong className="text-zinc-300">{result.settings.min_size} px^2</strong></div>
-            <div className="mt-2 flex justify-between"><span>TTA</span><strong className="text-zinc-300">{result.settings.use_tta ? 'ON' : 'OFF'}</strong></div>
+          <section className="mt-5">
+            <h2 className="mb-2 text-[10px] font-bold uppercase text-zinc-500">Settings</h2>
+            <div className="rounded-md border border-white/5 bg-black/20 p-3 font-mono text-[9px] text-zinc-500">
+              <div className="flex justify-between"><span>MASK THRESHOLD</span><strong className="text-zinc-300">{result.settings.mask_threshold}</strong></div>
+              <div className="mt-2 flex justify-between"><span>PEAK THRESHOLD</span><strong className="text-zinc-300">{result.settings.peak_threshold}</strong></div>
+              <div className="mt-2 flex justify-between"><span>MIN AREA</span><strong className="text-zinc-300">{result.settings.min_size} px^2</strong></div>
+              <div className="mt-2 flex justify-between"><span>TTA</span><strong className="text-zinc-300">{result.settings.use_tta ? 'ON' : 'OFF'}</strong></div>
+            </div>
           </section>
 
-          <button className="mt-auto rounded border border-white/10 py-2 text-[10px] font-semibold uppercase text-zinc-500 hover:text-white" type="button" onClick={onReset}>Close analysis</button>
+          <button className="mt-4 rounded border border-white/10 py-2 text-[10px] font-semibold uppercase text-zinc-400 hover:text-white xl:mt-auto" type="button" onClick={onReset}>Close analysis</button>
         </aside>
 
-        <main className="relative min-h-[66vh] flex-1 overflow-hidden bg-black xl:min-h-0">
+        <main className="order-1 relative min-h-[56vh] flex-1 overflow-hidden bg-black md:order-none md:min-h-[66vh] xl:min-h-0">
           <div className="absolute left-4 top-4 z-20 flex items-center gap-1 rounded-md border border-white/10 bg-[#121317]/95 p-1 shadow-xl">
             <span className="flex items-center gap-2 px-2 font-mono text-[10px] font-bold uppercase text-zinc-300"><Activity className="h-3.5 w-3.5 text-blue-500" />{views.find((view) => view.id === activeView)?.label}</span>
             <span className="mx-1 h-5 w-px bg-white/10" />
-            <button className="grid h-7 w-7 place-items-center rounded text-zinc-400 hover:bg-white/5 hover:text-white" type="button" title="Reset view" onClick={() => { setZoom(1); setRotation(0); }}><Focus className="h-4 w-4" /></button>
-            <button className="grid h-7 w-7 place-items-center rounded text-zinc-400 hover:bg-white/5 hover:text-white" type="button" title="Rotate image" onClick={() => setRotation((value) => (value + 90) % 360)}><RotateCcw className="h-4 w-4" /></button>
+            <button className="grid h-7 w-7 place-items-center rounded text-zinc-400 hover:bg-white/5 hover:text-white" type="button" title="Reset view" aria-label="Reset view" onClick={() => { setZoom(1); setRotation(0); }}><Focus className="h-4 w-4" /></button>
+            <button className="grid h-7 w-7 place-items-center rounded text-zinc-400 hover:bg-white/5 hover:text-white" type="button" title="Rotate image" aria-label="Rotate image" onClick={() => setRotation((value) => (value + 90) % 360)}><RotateCcw className="h-4 w-4" /></button>
           </div>
 
           <div className="absolute left-4 top-16 z-20 flex w-9 flex-col rounded-md border border-white/10 bg-[#121317]/95 p-1 shadow-xl">
-            <button className="grid h-8 place-items-center text-zinc-400 hover:text-white" type="button" title="Zoom in" onClick={() => setZoom((value) => Math.min(3, value + 0.25))}><Plus className="h-4 w-4" /></button>
-            <button className="grid h-8 place-items-center border-y border-white/10 text-zinc-400 hover:text-white" type="button" title="Zoom out" onClick={() => setZoom((value) => Math.max(0.5, value - 0.25))}><Minus className="h-4 w-4" /></button>
-            <button className="grid h-8 place-items-center text-zinc-400 hover:text-white" type="button" title="Fit image" onClick={() => setZoom(1)}><Maximize className="h-4 w-4" /></button>
+            <button className="grid h-8 place-items-center text-zinc-400 hover:text-white" type="button" title="Zoom in" aria-label="Zoom in" onClick={() => setZoom((value) => Math.min(3, value + 0.25))}><Plus className="h-4 w-4" /></button>
+            <button className="grid h-8 place-items-center border-y border-white/10 text-zinc-400 hover:text-white" type="button" title="Zoom out" aria-label="Zoom out" onClick={() => setZoom((value) => Math.max(0.5, value - 0.25))}><Minus className="h-4 w-4" /></button>
+            <button className="grid h-8 place-items-center text-zinc-400 hover:text-white" type="button" title="Fit image" aria-label="Fit image" onClick={() => setZoom(1)}><Maximize className="h-4 w-4" /></button>
           </div>
 
-          <div className="absolute right-4 top-4 z-20 w-40 rounded-md border border-white/10 bg-[#121317]/95 p-3 shadow-xl">
+          <div className="absolute right-4 top-4 z-20 hidden w-44 rounded-md border border-white/10 bg-[#121317]/95 p-3 shadow-xl md:block">
             <h2 className="border-b border-white/10 pb-2 text-[10px] font-bold uppercase text-zinc-300">Output layers</h2>
             <div className="mt-2 space-y-2 font-mono text-[9px] font-bold uppercase">
-              <button className="flex w-full items-center text-blue-300" type="button" onClick={() => setActiveView('overlay')}><span className="mr-2 h-2 w-2 rounded-sm bg-blue-500" />Instance overlay</button>
-              <button className="flex w-full items-center text-fuchsia-300" type="button" onClick={() => setActiveView('foreground_score')}><span className="mr-2 h-2 w-2 rounded-sm bg-fuchsia-500" />Foreground score</button>
-              <button className="flex w-full items-center text-amber-200" type="button" onClick={() => setActiveView('distance')}><span className="mr-2 h-2 w-2 rounded-sm bg-amber-400" />Distance map</button>
-              {result.images.tta_disagreement && <button className="flex w-full items-center text-emerald-200" type="button" onClick={() => setActiveView('tta_disagreement')}><span className="mr-2 h-2 w-2 rounded-sm bg-emerald-400" />TTA disagreement</button>}
+              <button className={cn('flex w-full items-center text-left', activeView === 'source' ? 'text-white' : 'text-zinc-300 hover:text-white')} type="button" aria-pressed={activeView === 'source'} onClick={() => setActiveView('source')}><span className="mr-2 h-2 w-2 rounded-sm bg-zinc-400" />Source</button>
+              <button className={cn('flex w-full items-center text-left', activeView === 'overlay' ? 'text-blue-200' : 'text-blue-300 hover:text-blue-200')} type="button" aria-pressed={activeView === 'overlay'} onClick={() => setActiveView('overlay')}><span className="mr-2 h-2 w-2 rounded-sm bg-blue-500" />Instance overlay</button>
+              <button className={cn('flex w-full items-center text-left', activeView === 'instances' ? 'text-cyan-200' : 'text-cyan-300 hover:text-cyan-200')} type="button" aria-pressed={activeView === 'instances'} onClick={() => setActiveView('instances')}><span className="mr-2 h-2 w-2 rounded-sm bg-cyan-400" />Instances</button>
+              <button className={cn('flex w-full items-center text-left', activeView === 'foreground_score' ? 'text-fuchsia-200' : 'text-fuchsia-300 hover:text-fuchsia-200')} type="button" aria-pressed={activeView === 'foreground_score'} onClick={() => setActiveView('foreground_score')}><span className="mr-2 h-2 w-2 rounded-sm bg-fuchsia-500" />Foreground score</button>
+              <button className={cn('flex w-full items-center text-left', activeView === 'distance' ? 'text-amber-100' : 'text-amber-200 hover:text-amber-100')} type="button" aria-pressed={activeView === 'distance'} onClick={() => setActiveView('distance')}><span className="mr-2 h-2 w-2 rounded-sm bg-amber-400" />Distance map</button>
+              {result.images.tta_disagreement && <button className={cn('flex w-full items-center text-left', activeView === 'tta_disagreement' ? 'text-emerald-100' : 'text-emerald-200 hover:text-emerald-100')} type="button" aria-pressed={activeView === 'tta_disagreement'} onClick={() => setActiveView('tta_disagreement')}><span className="mr-2 h-2 w-2 rounded-sm bg-emerald-400" />TTA disagreement</button>}
             </div>
           </div>
 
@@ -151,10 +215,11 @@ export function DashboardView({result, sourceUrl, caseId, fileName, health, onRe
               src={viewSource}
               alt={`${activeView} analysis view`}
               onLoad={(event) => setDimensions(`${event.currentTarget.naturalWidth} x ${event.currentTarget.naturalHeight} px`)}
+              onError={() => setDimensions('')}
             />
           </div>
 
-          <div className="absolute bottom-4 left-4 z-20 flex items-center gap-3 rounded-md border border-white/10 bg-[#121317]/95 px-3 py-2 font-mono text-[9px] font-bold uppercase text-zinc-400"><span>Zoom {Math.round(zoom * 100)}%</span><span className="h-3 w-px bg-white/20" /><span>{dimensions}</span></div>
+          <div className="absolute bottom-4 left-4 z-20 flex items-center gap-3 rounded-md border border-white/10 bg-[#121317]/95 px-3 py-2 font-mono text-[9px] font-bold uppercase text-zinc-400"><span>Zoom {Math.round(zoom * 100)}%</span>{dimensions && <><span className="h-3 w-px bg-white/20" /><span>{dimensions}</span></>}</div>
 
           <div className="absolute bottom-5 right-4 z-20 hidden overflow-hidden rounded-md border border-white/10 bg-[#121317]/95 shadow-xl sm:block">
             <div className="flex items-center justify-between border-b border-white/10 px-3 py-2 text-[9px] font-bold uppercase text-zinc-400"><span>Source reference</span><ImageIcon className="h-3 w-3" /></div>
@@ -162,7 +227,7 @@ export function DashboardView({result, sourceUrl, caseId, fileName, health, onRe
           </div>
         </main>
 
-        <aside className="flex w-full shrink-0 flex-col gap-4 border-l border-white/10 bg-[#0c0d10] p-4 xl:w-[380px] xl:overflow-y-auto">
+        <aside className="order-2 flex w-full shrink-0 flex-col gap-4 border-t border-white/10 bg-[#0c0d10] p-4 md:order-none xl:w-[380px] xl:border-l xl:border-t-0 xl:overflow-y-auto">
           <section className="overflow-hidden rounded-md border border-white/10 bg-[#121317]">
             <header className="flex items-center justify-between border-b border-white/10 px-3 py-2"><h2 className="text-[10px] font-bold uppercase text-zinc-400">Segmentation results</h2><ScanSearch className="h-3.5 w-3.5 text-blue-400" /></header>
             <div className="bg-[#191a20] p-3">

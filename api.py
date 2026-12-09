@@ -5,9 +5,11 @@ import os
 import re
 import secrets
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 from functools import lru_cache
 from pathlib import Path
+from threading import Lock
 from typing import Annotated
 from uuid import uuid4
 
@@ -15,10 +17,12 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+from starlette.datastructures import Headers, MutableHeaders
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from src.analysis_service import AnalysisOptions, perform_analysis
 from src.config import select_device
-from src.http_limits import RequestBodyLimitMiddleware
+from src.http_limits import AuthRejection, RequestAuthMiddleware, RequestBodyLimitMiddleware
 from src.inference import AttnDistInference
 from src.input_validation import ImageInputError, decode_image
 from src.provenance import AuditStore
@@ -60,64 +64,79 @@ CHECKPOINT_CANDIDATES = (
 REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 ACTOR_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@:-]{0,127}$")
 
-app = FastAPI(
-    title="Attn-Dist-Net API",
-    version="1.0.0",
-    docs_url="/docs" if os.getenv("ATTNDIST_ENABLE_DOCS", "1") == "1" else None,
-    redoc_url=None,
-)
+_MAX_CHECKPOINT_CACHE_ENTRIES = 4
+_CHECKPOINT_CACHE_LOCK = Lock()
+_CHECKPOINT_DIGEST_CACHE: dict[tuple[str, int, int], str] = {}
+_CHECKPOINT_ENGINE_CACHE: dict[tuple[str, str, str], AttnDistInference] = {}
+_CHECKPOINT_ERROR_CACHE: dict[tuple[str, int, int, str], Exception] = {}
+
+_AUDIT_CACHE_LOCK = Lock()
+_VERIFIED_AUDIT_DIRS: set[str] = set()
+
+
+def clear_runtime_caches() -> None:
+    """Clear in-process checkpoint and audit verification caches (primarily for tests)."""
+    with _CHECKPOINT_CACHE_LOCK:
+        _CHECKPOINT_DIGEST_CACHE.clear()
+        _CHECKPOINT_ENGINE_CACHE.clear()
+        _CHECKPOINT_ERROR_CACHE.clear()
+    with _AUDIT_CACHE_LOCK:
+        _VERIFIED_AUDIT_DIRS.clear()
+    load_engine.cache_clear()
+
 
 def maximum_request_bytes() -> int:
     return MAX_UPLOAD_BYTES + MAX_MULTIPART_OVERHEAD_BYTES
 
 
-app.add_middleware(
-    RequestBodyLimitMiddleware,
-    limit_getter=maximum_request_bytes,
-    paths=frozenset({"/api/analyze"}),
-)
+class SecurityHeadersMiddleware:
+    """Attach security headers, request IDs, and timing logs at the ASGI boundary."""
 
-allowed_origins = list(parse_allowed_origins(os.getenv("ATTNDIST_ALLOWED_ORIGINS", "")))
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=allowed_origins,
-    allow_origin_regex=None
-    if allowed_origins
-    else r"https?://(localhost|127\.0\.0\.1)(:\d+)?",
-    allow_credentials=False,
-    allow_methods=["GET", "POST"],
-    allow_headers=["Authorization", "Content-Type", "X-Actor-ID", "X-Request-ID"],
-)
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
 
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
 
-@app.middleware("http")
-async def secure_and_log(
-    request: Request, call_next: Callable[[Request], Awaitable[Response]]
-) -> Response:
-    supplied_request_id = request.headers.get("X-Request-ID", "")
-    request_id = (
-        supplied_request_id
-        if REQUEST_ID_PATTERN.fullmatch(supplied_request_id)
-        else str(uuid4())
-    )
-    started = time.perf_counter()
-    response = await call_next(request)
-    response.headers["X-Request-ID"] = request_id
-    response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["X-Frame-Options"] = "DENY"
-    response.headers["Referrer-Policy"] = "no-referrer"
-    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
-    if request.url.path.startswith("/api/"):
-        response.headers["Cache-Control"] = "no-store"
-    LOGGER.info(
-        "request_id=%s method=%s path=%s status=%d duration_ms=%.1f",
-        request_id,
-        request.method,
-        request.url.path,
-        response.status_code,
-        (time.perf_counter() - started) * 1000,
-    )
-    return response
+        supplied_request_id = Headers(scope=scope).get("X-Request-ID", "")
+        request_id = (
+            supplied_request_id
+            if REQUEST_ID_PATTERN.fullmatch(supplied_request_id)
+            else str(uuid4())
+        )
+        method = str(scope.get("method", ""))
+        path = str(scope.get("path", ""))
+        started = time.perf_counter()
+        status_code = 500
+
+        async def send_with_headers(message: Message) -> None:
+            nonlocal status_code
+            if message["type"] == "http.response.start":
+                status_code = int(message["status"])
+                message.setdefault("headers", [])
+                headers = MutableHeaders(scope=message)
+                headers["X-Request-ID"] = request_id
+                headers["X-Content-Type-Options"] = "nosniff"
+                headers["X-Frame-Options"] = "DENY"
+                headers["Referrer-Policy"] = "no-referrer"
+                headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+                if path.startswith("/api/"):
+                    headers["Cache-Control"] = "no-store"
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_with_headers)
+        finally:
+            LOGGER.info(
+                "request_id=%s method=%s path=%s status=%d duration_ms=%.1f",
+                request_id,
+                method,
+                path,
+                status_code,
+                (time.perf_counter() - started) * 1000,
+            )
 
 
 def checkpoint_path() -> Path | None:
@@ -142,8 +161,94 @@ def active_engine(config: RuntimeConfig | None = None) -> tuple[Path, str, AttnD
     if checkpoint is None:
         raise FileNotFoundError("No inference checkpoint is installed")
     resolved = checkpoint.resolve()
-    _, digest = read_verified_checkpoint(resolved, config.approved_checkpoint_sha256)
-    return resolved, digest, load_engine(str(resolved), digest)
+    try:
+        stat_result = resolved.stat()
+    except OSError as error:
+        raise FileNotFoundError("No inference checkpoint is installed") from error
+
+    file_key = (str(resolved), stat_result.st_mtime_ns, stat_result.st_size)
+    device = select_device()
+    error_key = (*file_key, device.type)
+
+    with _CHECKPOINT_CACHE_LOCK:
+        digest = _CHECKPOINT_DIGEST_CACHE.get(file_key)
+        content: bytes | None = None
+        if digest is None:
+            try:
+                content, digest = read_verified_checkpoint(resolved, None)
+            except OSError as error:
+                raise FileNotFoundError("No inference checkpoint is installed") from error
+            if len(_CHECKPOINT_DIGEST_CACHE) >= _MAX_CHECKPOINT_CACHE_ENTRIES:
+                _CHECKPOINT_DIGEST_CACHE.pop(next(iter(_CHECKPOINT_DIGEST_CACHE)))
+            _CHECKPOINT_DIGEST_CACHE[file_key] = digest
+
+        if (
+            config.approved_checkpoint_sha256 is not None
+            and digest != config.approved_checkpoint_sha256
+        ):
+            raise RuntimeConfigurationError(
+                "Installed checkpoint does not match the approved digest."
+            )
+
+        cached_error = _CHECKPOINT_ERROR_CACHE.get(error_key)
+        if cached_error is not None:
+            raise cached_error
+
+        engine_key = (str(resolved), digest, device.type)
+        engine = _CHECKPOINT_ENGINE_CACHE.get(engine_key)
+        if engine is None:
+            try:
+                if content is None:
+                    engine = load_engine(str(resolved), digest)
+                else:
+                    engine = AttnDistInference.from_checkpoint_bytes(content, device)
+            except Exception as error:
+                if len(_CHECKPOINT_ERROR_CACHE) >= _MAX_CHECKPOINT_CACHE_ENTRIES:
+                    _CHECKPOINT_ERROR_CACHE.pop(next(iter(_CHECKPOINT_ERROR_CACHE)))
+                _CHECKPOINT_ERROR_CACHE[error_key] = error
+                raise
+            if len(_CHECKPOINT_ENGINE_CACHE) >= _MAX_CHECKPOINT_CACHE_ENTRIES:
+                _CHECKPOINT_ENGINE_CACHE.pop(next(iter(_CHECKPOINT_ENGINE_CACHE)))
+            _CHECKPOINT_ENGINE_CACHE[engine_key] = engine
+
+    return resolved, digest, engine
+
+
+def _verify_audit_store_once(audit_dir: Path) -> None:
+    resolved = str(audit_dir.resolve())
+    with _AUDIT_CACHE_LOCK:
+        already_verified = resolved in _VERIFIED_AUDIT_DIRS
+    if not already_verified:
+        AuditStore(audit_dir).ensure_ready()
+        with _AUDIT_CACHE_LOCK:
+            _VERIFIED_AUDIT_DIRS.add(resolved)
+        return
+    AuditStore(audit_dir).check_accessible()
+
+
+def _health_payload(
+    *,
+    status: str,
+    ready: bool,
+    operating_mode: str,
+    device: str,
+    release_id: str | None = None,
+    checkpoint: str | None = None,
+    postprocessing: dict[str, float | int] | None = None,
+    detail: str | None = None,
+) -> dict[str, object]:
+    is_controlled = operating_mode == "controlled"
+    return {
+        "status": status,
+        "ready": ready,
+        "operating_mode": operating_mode,
+        "release_id": None if is_controlled else release_id,
+        "device": device,
+        "checkpoint": None if is_controlled else checkpoint,
+        "checkpoint_sha256": None,
+        "postprocessing": None if is_controlled else postprocessing,
+        "detail": detail,
+    }
 
 
 def runtime_status() -> dict[str, object]:
@@ -152,94 +257,92 @@ def runtime_status() -> dict[str, object]:
         config = RuntimeConfig.from_environment()
     except RuntimeConfigurationError:
         LOGGER.exception("Runtime configuration validation failed")
-        return {
-            "status": "configuration_error",
-            "ready": False,
-            "operating_mode": "invalid",
-            "release_id": None,
-            "device": device,
-            "checkpoint": None,
-            "checkpoint_sha256": None,
-            "postprocessing": None,
-            "detail": "Runtime safeguards are incomplete or invalid.",
-        }
+        return _health_payload(
+            status="configuration_error",
+            ready=False,
+            operating_mode="invalid",
+            device=device,
+            detail="Runtime safeguards are incomplete or invalid.",
+        )
     if config.is_controlled and config.audit_dir is not None:
         try:
-            AuditStore(config.audit_dir).ensure_ready()
+            _verify_audit_store_once(config.audit_dir)
         except (OSError, RuntimeError):
             LOGGER.exception("Controlled audit storage validation failed")
-            return {
-                "status": "configuration_error",
-                "ready": False,
-                "operating_mode": config.operating_mode,
-                "release_id": config.release_id,
-                "device": device,
-                "checkpoint": None,
-                "checkpoint_sha256": None,
-                "postprocessing": None,
-                "detail": "Controlled audit storage is unavailable or invalid.",
-            }
+            return _health_payload(
+                status="configuration_error",
+                ready=False,
+                operating_mode=config.operating_mode,
+                device=device,
+                detail="Controlled audit storage is unavailable or invalid.",
+            )
     checkpoint = checkpoint_path()
     if checkpoint is None:
-        return {
-            "status": "setup_required",
-            "ready": False,
-            "operating_mode": config.operating_mode,
-            "release_id": config.release_id,
-            "device": device,
-            "checkpoint": None,
-            "checkpoint_sha256": None,
-            "postprocessing": None,
-            "detail": "No version-2 inference checkpoint is installed.",
-        }
+        return _health_payload(
+            status="setup_required",
+            ready=False,
+            operating_mode=config.operating_mode,
+            device=device,
+            release_id=config.release_id,
+            detail="No version-2 inference checkpoint is installed.",
+        )
     try:
-        resolved, digest, engine = active_engine(config)
-        return {
-            "status": "ready",
-            "ready": True,
-            "operating_mode": config.operating_mode,
-            "release_id": config.release_id,
-            "device": device,
-            "checkpoint": resolved.name,
-            "checkpoint_sha256": digest,
-            "postprocessing": engine.postprocess.as_dict(),
-            "detail": None,
-        }
+        resolved, _, engine = active_engine(config)
+        return _health_payload(
+            status="ready",
+            ready=True,
+            operating_mode=config.operating_mode,
+            device=device,
+            release_id=config.release_id,
+            checkpoint=resolved.name,
+            postprocessing=engine.postprocess.as_dict(),
+        )
+    except FileNotFoundError:
+        return _health_payload(
+            status="setup_required",
+            ready=False,
+            operating_mode=config.operating_mode,
+            device=device,
+            release_id=config.release_id,
+            detail="No version-2 inference checkpoint is installed.",
+        )
     except Exception:
         LOGGER.exception("Checkpoint validation failed")
-        return {
-            "status": "invalid_checkpoint",
-            "ready": False,
-            "operating_mode": config.operating_mode,
-            "release_id": config.release_id,
-            "device": device,
-            "checkpoint": checkpoint.name,
-            "checkpoint_sha256": None,
-            "postprocessing": None,
-            "detail": "Checkpoint failed schema or model compatibility validation.",
-        }
+        return _health_payload(
+            status="invalid_checkpoint",
+            ready=False,
+            operating_mode=config.operating_mode,
+            device=device,
+            release_id=config.release_id,
+            checkpoint=checkpoint.name,
+            detail="Checkpoint failed schema or model compatibility validation.",
+        )
 
 
-@app.get("/api/live")
 def live() -> dict[str, str]:
     return {"status": "alive"}
 
 
-@app.get("/api/health")
 def health() -> dict[str, object]:
     return runtime_status()
 
 
-@app.get("/api/ready")
 def ready() -> Response:
     status = runtime_status()
-    return JSONResponse(status_code=200 if status["ready"] else 503, content=status)
+    return JSONResponse(
+        status_code=200 if status["ready"] else 503,
+        content={"status": status["status"], "ready": status["ready"]},
+    )
 
 
-def controlled_actor(request: Request, config: RuntimeConfig) -> str | None:
+def _resolve_controlled_actor(
+    auth_values: Sequence[str],
+    actor_values: Sequence[str],
+    config: RuntimeConfig,
+) -> str | None:
     if not config.is_controlled:
         return None
-    authorization = request.headers.get("Authorization", "")
+    authorization = auth_values[0] if len(auth_values) == 1 else ""
     expected = f"Bearer {config.api_token}"
     if not secrets.compare_digest(authorization, expected):
         raise HTTPException(
@@ -247,7 +350,12 @@ def controlled_actor(request: Request, config: RuntimeConfig) -> str | None:
             detail="Authentication is required for controlled operation.",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    actor = request.headers.get("X-Actor-ID", "").strip()
+    if len(actor_values) != 1:
+        raise HTTPException(
+            status_code=400,
+            detail="A valid X-Actor-ID is required for the audit record.",
+        )
+    actor = actor_values[0].strip()
     if not ACTOR_ID_PATTERN.fullmatch(actor):
         raise HTTPException(
             status_code=400,
@@ -256,7 +364,42 @@ def controlled_actor(request: Request, config: RuntimeConfig) -> str | None:
     return actor
 
 
-@app.post("/api/analyze")
+def controlled_actor(request: Request, config: RuntimeConfig) -> str | None:
+    return _resolve_controlled_actor(
+        request.headers.getlist("Authorization"),
+        request.headers.getlist("X-Actor-ID"),
+        config,
+    )
+
+
+def _scope_header_values(scope: Scope, target_name: bytes) -> list[str]:
+    target = target_name.lower()
+    return [
+        value.decode("latin-1")
+        for name, value in scope.get("headers", [])
+        if name.lower() == target
+    ]
+
+
+def authorize_controlled_request(scope: Scope) -> AuthRejection | None:
+    if str(scope.get("method", "")).upper() != "POST":
+        return None
+    try:
+        config = RuntimeConfig.from_environment()
+    except RuntimeConfigurationError:
+        return AuthRejection(503, "Runtime safeguards are not ready.")
+    try:
+        _resolve_controlled_actor(
+            _scope_header_values(scope, b"authorization"),
+            _scope_header_values(scope, b"x-actor-id"),
+            config,
+        )
+    except HTTPException as error:
+        headers = dict(error.headers) if error.headers else None
+        return AuthRejection(error.status_code, str(error.detail), headers)
+    return None
+
+
 def analyze(
     request: Request,
     file: Annotated[UploadFile, File()],
@@ -274,7 +417,7 @@ def analyze(
     except RuntimeConfigurationError as error:
         raise HTTPException(status_code=503, detail="Runtime safeguards are not ready.") from error
     actor = controlled_actor(request, config)
-    if config.is_controlled and config.audit_dir is not None:
+    if config.audit_dir is not None:
         try:
             AuditStore(config.audit_dir).ensure_ready()
         except (OSError, RuntimeError) as error:
@@ -325,15 +468,79 @@ def analyze(
     )
 
 
-if (WEB_DIST / "assets").is_dir():
-    app.mount("/assets", StaticFiles(directory=WEB_DIST / "assets"), name="assets")
-
-
-@app.get("/{path:path}", include_in_schema=False)
 def web_app(path: str) -> FileResponse:
-    if path.startswith("api/"):
+    if path.startswith("api/") or path in {"docs", "openapi.json"}:
         raise HTTPException(status_code=404, detail="API route not found.")
     index = WEB_DIST / "index.html"
     if not index.is_file():
         raise HTTPException(status_code=404, detail="Web build is not installed.")
     return FileResponse(index)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    try:
+        config = RuntimeConfig.from_environment()
+    except RuntimeConfigurationError:
+        LOGGER.exception("Startup runtime configuration validation failed")
+        yield
+        return
+
+    if config.is_controlled and config.audit_dir is not None:
+        try:
+            _verify_audit_store_once(config.audit_dir)
+        except (OSError, RuntimeError):
+            LOGGER.exception("Startup controlled audit storage validation failed")
+
+    if checkpoint_path() is not None:
+        try:
+            active_engine(config)
+        except Exception:
+            LOGGER.exception("Startup checkpoint validation failed")
+    yield
+
+
+def create_app() -> FastAPI:
+    docs_enabled = os.getenv("ATTNDIST_ENABLE_DOCS", "1") == "1"
+    application = FastAPI(
+        title="Attn-Dist-Net API",
+        version="1.0.0",
+        docs_url="/docs" if docs_enabled else None,
+        openapi_url="/openapi.json" if docs_enabled else None,
+        redoc_url=None,
+        lifespan=lifespan,
+    )
+    application.add_middleware(
+        RequestBodyLimitMiddleware,
+        limit_getter=maximum_request_bytes,
+        paths=frozenset({"/api/analyze"}),
+    )
+    application.add_middleware(
+        RequestAuthMiddleware,
+        validator=authorize_controlled_request,
+        paths=frozenset({"/api/analyze"}),
+    )
+    allowed_origins = list(parse_allowed_origins(os.getenv("ATTNDIST_ALLOWED_ORIGINS", "")))
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=allowed_origins,
+        allow_origin_regex=None
+        if allowed_origins
+        else r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
+        allow_credentials=False,
+        allow_methods=["GET", "POST"],
+        allow_headers=["Authorization", "Content-Type", "X-Actor-ID", "X-Request-ID"],
+    )
+    application.add_middleware(SecurityHeadersMiddleware)
+
+    application.get("/api/live")(live)
+    application.get("/api/health")(health)
+    application.get("/api/ready")(ready)
+    application.post("/api/analyze")(analyze)
+    if (WEB_DIST / "assets").is_dir():
+        application.mount("/assets", StaticFiles(directory=WEB_DIST / "assets"), name="assets")
+    application.get("/{path:path}", include_in_schema=False)(web_app)
+    return application
+
+
+app = create_app()

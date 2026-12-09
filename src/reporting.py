@@ -19,8 +19,22 @@ class AnalysisArtifacts:
     measurements: list[dict[str, float | int]]
 
 
+MEASUREMENT_COLUMNS: tuple[str, ...] = (
+    "instance_id",
+    "area_px",
+    "perimeter_px",
+    "eccentricity",
+    "centroid_y",
+    "centroid_x",
+)
+
+
 def build_artifacts(image: np.ndarray, instances: np.ndarray) -> AnalysisArtifacts:
-    overlay = (label2rgb(instances, image=image, alpha=0.45, bg_label=0) * 255).astype(np.uint8)
+    overlay = np.clip(
+        label2rgb(instances, image=image, alpha=0.45, bg_label=0) * 255,
+        0,
+        255,
+    ).astype(np.uint8)
     table = regionprops_table(
         instances,
         properties=("label", "area", "perimeter", "eccentricity", "centroid"),
@@ -41,7 +55,7 @@ def build_artifacts(image: np.ndarray, instances: np.ndarray) -> AnalysisArtifac
 
 def measurements_csv(rows: list[dict[str, float | int]]) -> bytes:
     stream = io.StringIO()
-    fieldnames = list(rows[0]) if rows else ["instance_id", "area_px", "perimeter_px"]
+    fieldnames = list(rows[0]) if rows else list(MEASUREMENT_COLUMNS)
     writer = csv.DictWriter(stream, fieldnames=fieldnames)
     writer.writeheader()
     writer.writerows(rows)

@@ -31,6 +31,45 @@ die() {
   exit 1
 }
 
+#find_python() {
+ # local candidate version
+#  if [[ -n "${PYTHON_BIN:-}" ]]; then
+  #  command -v "$PYTHON_BIN" >/dev/null 2>&1 || die "PYTHON_BIN is not executable: $PYTHON_BIN"
+   # printf '%s\n' "$PYTHON_BIN"
+   # return
+ # fi
+#  for candidate in python3.12 python3.13 python3.11 python3.10; do
+#    if command -v "$candidate" >/dev/null 2>&1; then
+ #     version="$($candidate -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
+  #    case "$version" in
+   #     3.10|3.11|3.12|3.13)
+   #       command -v "$candidate"
+   #       return
+   #       ;;
+    #  esac
+#    fi
+ # done
+ # die "Python 3.10-3.13 is required. Python 3.12 is recommended."
+#}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+#09.dec.26_tue-willMissYouJ<3-14:30
+
 find_python() {
   local candidate version
   if [[ -n "${PYTHON_BIN:-}" ]]; then
@@ -38,7 +77,7 @@ find_python() {
     printf '%s\n' "$PYTHON_BIN"
     return
   fi
-  for candidate in python3.12 python3.13 python3.11 python3.10; do
+  for candidate in python3.12 python3.13 python3.11 python3.10 python3; do
     if command -v "$candidate" >/dev/null 2>&1; then
       version="$($candidate -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
       case "$version" in
@@ -49,8 +88,18 @@ find_python() {
       esac
     fi
   done
-  die "Python 3.10-3.13 is required. Python 3.12 is recommended."
+  if command -v uv >/dev/null 2>&1; then
+    uv python install 3.12 >/dev/null 2>&1 || true
+    if uv python find 3.12 >/dev/null 2>&1; then
+      uv python find 3.12
+      return
+    fi
+  fi
+  die "Python 3.10-3.13 is required (or install uv). Python 3.12 is recommended."
 }
+
+
+
 
 venv_is_healthy() {
   [[ -f "$STAMP_FILE" ]] \

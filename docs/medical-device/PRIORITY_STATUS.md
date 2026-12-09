@@ -29,7 +29,7 @@ runtime contains no `/bin/sh`, BusyBox executable or `apk`; Trivy 0.70.0 reporte
 Wolfi or Python findings; the repository misconfiguration/secret gate reported zero findings; and a
 validated container CycloneDX SBOM was generated. The same controls then passed on a clean, native
 AMD64 GitHub runner for commit `bd69363b10373d6d1a627e4cc3a6c0bc386e2498` in quality run
-[`29517452489`](https://github.com/VampFay/sem6-miniPwith-withdaBOIS-/actions/runs/29517452489),
+[`29517452489`](https://github.com/VampFay/attn-dist-net/actions/runs/29517452489),
 including the high/critical image gate, configuration/secret scan, no-shell/no-package-manager smoke
 test, numeric non-root-user check and retained CycloneDX SBOM. This resolves the identified
 Debian/Distroless container-vulnerability finding for the repository-controlled candidate at the

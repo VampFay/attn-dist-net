@@ -1,5 +1,6 @@
 import hashlib
 import io
+import os
 from pathlib import Path
 
 import anyio
@@ -14,13 +15,17 @@ from api import app
 from src.inference import PostprocessConfig
 
 
-def request(method: str, path: str, **kwargs) -> httpx.Response:
+def _request_for_app(target_app, method: str, path: str, **kwargs) -> httpx.Response:
     async def send() -> httpx.Response:
-        transport = httpx.ASGITransport(app=app)
+        transport = httpx.ASGITransport(app=target_app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
             return await client.request(method, path, **kwargs)
 
     return anyio.run(send)
+
+
+def request(method: str, path: str, **kwargs) -> httpx.Response:
+    return _request_for_app(app, method, path, **kwargs)
 
 
 def test_health_exposes_runtime_without_private_paths() -> None:
@@ -36,6 +41,7 @@ def test_health_exposes_runtime_without_private_paths() -> None:
     assert isinstance(payload["ready"], bool)
     assert payload["device"] in {"CPU", "CUDA", "MPS"}
     assert not payload.get("checkpoint") or "/" not in payload["checkpoint"]
+    assert payload["checkpoint_sha256"] is None
     assert payload["postprocessing"] is None or set(payload["postprocessing"]) == {
         "mask_threshold",
         "peak_threshold",
@@ -274,3 +280,213 @@ def test_api_size_settings_fail_closed(monkeypatch) -> None:
     monkeypatch.setenv("ATTNDIST_TEST_LIMIT", "0")
     with pytest.raises(api.RuntimeConfigurationError, match="at least 1"):
         api.read_integer_setting("ATTNDIST_TEST_LIMIT", 10, 1)
+
+
+def _set_controlled_env(monkeypatch: pytest.MonkeyPatch, audit_dir: Path) -> str:
+    token = "s" * 32
+    monkeypatch.setenv("ATTNDIST_OPERATING_MODE", "controlled")
+    monkeypatch.setenv("ATTNDIST_RELEASE_ID", "release-1")
+    monkeypatch.setenv("ATTNDIST_APPROVED_CHECKPOINT_SHA256", "b" * 64)
+    monkeypatch.setenv("ATTNDIST_AUDIT_DIR", str(audit_dir))
+    monkeypatch.setenv("ATTNDIST_API_TOKEN", token)
+    monkeypatch.setenv("ATTNDIST_ALLOWED_ORIGINS", "https://lab.example")
+    return token
+
+
+def test_openapi_disabled_when_docs_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ATTNDIST_ENABLE_DOCS", "0")
+    disabled_app = api.create_app()
+    assert disabled_app.openapi_url is None
+    assert disabled_app.docs_url is None
+    assert _request_for_app(disabled_app, "GET", "/openapi.json").status_code == 404
+    assert _request_for_app(disabled_app, "GET", "/docs").status_code == 404
+
+    monkeypatch.setenv("ATTNDIST_ENABLE_DOCS", "1")
+    enabled_app = api.create_app()
+    assert enabled_app.openapi_url == "/openapi.json"
+    schema_response = _request_for_app(enabled_app, "GET", "/openapi.json")
+    assert schema_response.status_code == 200
+    assert "openapi" in schema_response.json()
+
+
+def test_health_and_ready_redact_sensitive_fields(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    api.clear_runtime_caches()
+    checkpoint = tmp_path / "secret-model.pt"
+    checkpoint.write_bytes(b"checkpoint")
+    monkeypatch.setattr(api, "checkpoint_path", lambda: checkpoint)
+    monkeypatch.setattr(
+        api,
+        "active_engine",
+        lambda config=None: (checkpoint, "b" * 64, FakeEngine()),
+    )
+
+    research_health = request("GET", "/api/health")
+    assert research_health.status_code == 200
+    research_payload = research_health.json()
+    assert research_payload["operating_mode"] == "research"
+    assert research_payload["checkpoint"] == "secret-model.pt"
+    assert research_payload["checkpoint_sha256"] is None
+    assert research_payload["postprocessing"] == FakeEngine.postprocess.as_dict()
+
+    _set_controlled_env(monkeypatch, tmp_path)
+    controlled_ready = request("GET", "/api/ready")
+    assert controlled_ready.status_code == 200
+    assert controlled_ready.json() == {"status": "ready", "ready": True}
+
+    controlled_health = request("GET", "/api/health")
+    assert controlled_health.status_code == 200
+    controlled_payload = controlled_health.json()
+    assert controlled_payload["status"] == "ready"
+    assert controlled_payload["ready"] is True
+    assert controlled_payload["operating_mode"] == "controlled"
+    assert controlled_payload["release_id"] is None
+    assert controlled_payload["checkpoint"] is None
+    assert controlled_payload["checkpoint_sha256"] is None
+    assert controlled_payload["postprocessing"] is None
+    api.clear_runtime_caches()
+
+
+def test_checkpoint_digest_and_engine_cached_by_stat(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    api.clear_runtime_caches()
+    checkpoint = tmp_path / "model.pt"
+    checkpoint.write_bytes(b"v1-checkpoint")
+    monkeypatch.setattr(api, "checkpoint_path", lambda: checkpoint)
+
+    read_calls = 0
+    load_calls = 0
+    real_read = api.read_verified_checkpoint
+
+    def counting_read(path: Path, expected_sha256: str | None) -> tuple[bytes, str]:
+        nonlocal read_calls
+        read_calls += 1
+        return real_read(path, expected_sha256)
+
+    def fake_from_bytes(cls, content: bytes, device: object) -> FakeEngine:
+        del cls, content, device
+        nonlocal load_calls
+        load_calls += 1
+        return FakeEngine()
+
+    monkeypatch.setattr(api, "read_verified_checkpoint", counting_read)
+    monkeypatch.setattr(
+        api.AttnDistInference,
+        "from_checkpoint_bytes",
+        classmethod(fake_from_bytes),
+    )
+
+    assert request("GET", "/api/health").status_code == 200
+    assert request("GET", "/api/health").status_code == 200
+    assert request("GET", "/api/ready").status_code == 200
+    assert request("GET", "/api/ready").status_code == 200
+    assert read_calls == 1
+    assert load_calls == 1
+
+    checkpoint.write_bytes(b"v2-checkpoint-updated")
+    stat_after = checkpoint.stat()
+    os.utime(checkpoint, ns=(stat_after.st_atime_ns, stat_after.st_mtime_ns + 1_000_000))
+    assert request("GET", "/api/health").status_code == 200
+    assert request("GET", "/api/ready").status_code == 200
+    assert read_calls == 2
+    assert load_calls == 2
+    api.clear_runtime_caches()
+
+
+def test_ready_and_health_avoid_repeated_audit_rehash_and_probe(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    api.clear_runtime_caches()
+    _set_controlled_env(monkeypatch, tmp_path)
+    checkpoint = tmp_path / "model.pt"
+    checkpoint.write_bytes(b"checkpoint")
+    monkeypatch.setattr(api, "checkpoint_path", lambda: checkpoint)
+    monkeypatch.setattr(
+        api,
+        "active_engine",
+        lambda config=None: (checkpoint, "b" * 64, FakeEngine()),
+    )
+
+    ensure_calls = 0
+    accessible_calls = 0
+    real_ensure = api.AuditStore.ensure_ready
+    real_accessible = api.AuditStore.check_accessible
+
+    def counting_ensure(self: api.AuditStore) -> str | None:
+        nonlocal ensure_calls
+        ensure_calls += 1
+        return real_ensure(self)
+
+    def counting_accessible(self: api.AuditStore) -> str | None:
+        nonlocal accessible_calls
+        accessible_calls += 1
+        return real_accessible(self)
+
+    monkeypatch.setattr(api.AuditStore, "ensure_ready", counting_ensure)
+    monkeypatch.setattr(api.AuditStore, "check_accessible", counting_accessible)
+
+    first = request("GET", "/api/ready")
+    assert first.status_code == 200
+    assert first.json() == {"status": "ready", "ready": True}
+    assert ensure_calls == 1
+    assert accessible_calls == 0
+
+    second = request("GET", "/api/ready")
+    third = request("GET", "/api/health")
+    assert second.status_code == 200
+    assert third.status_code == 200
+    assert ensure_calls == 1
+    assert accessible_calls == 2
+    api.clear_runtime_caches()
+
+
+def test_controlled_mode_rejects_pre_auth_without_reading_body(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    token = _set_controlled_env(monkeypatch, tmp_path)
+    headers_base = {"Content-Type": "multipart/form-data; boundary=attndist-boundary"}
+
+    async def send_stream(extra_headers: dict[str, str]) -> tuple[httpx.Response, int]:
+        chunks_read = 0
+
+        async def chunks():
+            nonlocal chunks_read
+            chunks_read += 1
+            yield b"--attndist-boundary--\r\n"
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.post(
+                "/api/analyze",
+                content=chunks(),
+                headers={**headers_base, **extra_headers},
+            )
+        return response, chunks_read
+
+    missing_auth, read_count = anyio.run(send_stream, {})
+    assert missing_auth.status_code == 401
+    assert missing_auth.headers["www-authenticate"] == "Bearer"
+    assert missing_auth.headers["cache-control"] == "no-store"
+    assert read_count == 0
+
+    wrong_auth, read_count = anyio.run(
+        send_stream, {"Authorization": "Bearer wrong-token", "X-Actor-ID": "lab-user"}
+    )
+    assert wrong_auth.status_code == 401
+    assert wrong_auth.headers["www-authenticate"] == "Bearer"
+    assert read_count == 0
+
+    missing_actor, read_count = anyio.run(
+        send_stream, {"Authorization": f"Bearer {token}"}
+    )
+    assert missing_actor.status_code == 400
+    assert "X-Actor-ID" in missing_actor.json()["detail"]
+    assert read_count == 0
+
+    invalid_actor, read_count = anyio.run(
+        send_stream, {"Authorization": f"Bearer {token}", "X-Actor-ID": "invalid actor"}
+    )
+    assert invalid_actor.status_code == 400
+    assert read_count == 0

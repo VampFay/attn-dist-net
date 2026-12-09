@@ -18,19 +18,7 @@ def test_qualification_url_requires_https_except_explicit_localhost() -> None:
 
 def test_qualification_verifies_runtime_and_analysis_identity() -> None:
     digest = "a" * 64
-    verify_ready(
-        {
-            "status": "ready",
-            "ready": True,
-            "operating_mode": "controlled",
-            "release_id": "release-1",
-            "checkpoint": "model.pt",
-            "checkpoint_sha256": digest,
-            "postprocessing": {"mask_threshold": 0.5},
-        },
-        "release-1",
-        digest,
-    )
+    verify_ready({"status": "ready", "ready": True})
     summary = verify_analysis(
         {
             "analysis_id": "SITE-OQ-SMOKE",
@@ -38,8 +26,10 @@ def test_qualification_verifies_runtime_and_analysis_identity() -> None:
                 "analysis_id": "SITE-OQ-SMOKE",
                 "release_id": "release-1",
                 "operating_mode": "controlled",
+                "checkpoint_name": "model.pt",
                 "checkpoint_sha256": digest,
                 "input_sha256": "b" * 64,
+                "settings": {"use_tta": False, "mask_threshold": 0.5},
             },
             "audit_receipt": {
                 "sequence": 1,
@@ -55,6 +45,13 @@ def test_qualification_verifies_runtime_and_analysis_identity() -> None:
     assert summary["audit_receipt"]["sequence"] == 1
 
 
+def test_qualification_rejects_non_ready_or_leaky_readiness() -> None:
+    with pytest.raises(QualificationError, match="Readiness check failed"):
+        verify_ready({"status": "setup_required", "ready": False})
+    with pytest.raises(QualificationError, match="unexpected fields"):
+        verify_ready({"status": "ready", "ready": True, "checkpoint_sha256": "a" * 64})
+
+
 def test_qualification_rejects_provenance_mismatch() -> None:
     with pytest.raises(QualificationError, match="provenance mismatch"):
         verify_analysis(
@@ -64,8 +61,10 @@ def test_qualification_rejects_provenance_mismatch() -> None:
                     "analysis_id": "A",
                     "release_id": "wrong",
                     "operating_mode": "controlled",
+                    "checkpoint_name": "model.pt",
                     "checkpoint_sha256": "a" * 64,
                     "input_sha256": "b" * 64,
+                    "settings": {"use_tta": False, "mask_threshold": 0.5},
                 },
                 "audit_receipt": {
                     "sequence": 1,

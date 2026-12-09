@@ -122,7 +122,7 @@ repository work alone.
   image passed read-only/native-library/audit/CPU smoke checks and Trivy 0.70.0 reported zero
   high/critical Wolfi or Python findings; the repository configuration/secret scan was also clean
   and a valid container CycloneDX SBOM was generated. Clean native AMD64 GitHub quality run
-  [`29517452489`](https://github.com/VampFay/sem6-miniPwith-withdaBOIS-/actions/runs/29517452489)
+  [`29517452489`](https://github.com/VampFay/attn-dist-net/actions/runs/29517452489)
   reproduced the build and smoke checks, passed the high/critical image gate and repository
   configuration/secret scan, and retained the container SBOM for commit
   `bd69363b10373d6d1a627e4cc3a6c0bc386e2498`. The identified base-image finding is therefore closed

@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -28,17 +29,16 @@ def describe(path: Path) -> tuple[np.ndarray, dict[str, object]]:
     }
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Validate prepared PanNuke arrays")
-    parser.add_argument("data_dir", type=Path, nargs="?", default=Path("data/pannuke"))
-    parser.add_argument("--require-complete", action="store_true")
-    parser.add_argument("--output", type=Path)
-    args = parser.parse_args()
-
-    images, image_info = describe(args.data_dir / "images.npy")
-    instances, instance_info = describe(args.data_dir / "instances.npy")
-    folds, fold_info = describe(args.data_dir / "folds.npy")
-    distance_path = args.data_dir / "distances.npy"
+def validate_dataset(
+    data_dir: Path,
+    *,
+    require_complete: bool = False,
+    output: Path | None = None,
+) -> dict[str, Any]:
+    images, image_info = describe(data_dir / "images.npy")
+    instances, instance_info = describe(data_dir / "instances.npy")
+    folds, fold_info = describe(data_dir / "folds.npy")
+    distance_path = data_dir / "distances.npy"
     distances, distance_info = (
         describe(distance_path) if distance_path.exists() else (None, None)
     )
@@ -54,16 +54,18 @@ def main() -> None:
     if distances is not None:
         if distances.dtype != np.float16 or distances.shape != instances.shape:
             raise ValueError("distances.npy must be float16 with shape [N, H, W]")
+        if not np.isfinite(distances).all():
+            raise ValueError("distances.npy values must be finite")
         if float(distances.min()) < 0 or float(distances.max()) > 1:
             raise ValueError("distances.npy values must be in [0, 1]")
 
     fold_counts = {fold: int(np.count_nonzero(folds == fold)) for fold in (1, 2, 3)}
-    if args.require_complete and fold_counts != EXPECTED_FOLD_COUNTS:
+    if require_complete and fold_counts != EXPECTED_FOLD_COUNTS:
         raise ValueError(
             f"Complete PanNuke fold counts must be {EXPECTED_FOLD_COUNTS}, found {fold_counts}"
         )
 
-    manifest = {
+    manifest: dict[str, Any] = {
         "format": "prepared-pannuke-v2",
         "sample_count": len(images),
         "fold_counts": fold_counts,
@@ -74,8 +76,23 @@ def main() -> None:
             *([distance_info] if distance_info else []),
         ],
     }
-    output = args.output or args.data_dir / "manifest.json"
-    output.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    manifest_path = output or data_dir / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    return manifest
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Validate prepared PanNuke arrays")
+    parser.add_argument("data_dir", type=Path, nargs="?", default=Path("data/pannuke"))
+    parser.add_argument("--require-complete", action="store_true")
+    parser.add_argument("--output", type=Path)
+    args = parser.parse_args()
+
+    manifest = validate_dataset(
+        args.data_dir,
+        require_complete=args.require_complete,
+        output=args.output,
+    )
     print(json.dumps(manifest, indent=2))
 
 

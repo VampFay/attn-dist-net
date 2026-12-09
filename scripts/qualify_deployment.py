@@ -72,21 +72,13 @@ def object_payload(response: httpx.Response, operation: str) -> dict[str, Any]:
     return value
 
 
-def verify_ready(payload: dict[str, Any], release_id: str, checkpoint_sha256: str) -> None:
-    expected = {
-        "status": "ready",
-        "ready": True,
-        "operating_mode": "controlled",
-        "release_id": release_id,
-        "checkpoint_sha256": checkpoint_sha256,
-    }
-    mismatches = [key for key, value in expected.items() if payload.get(key) != value]
-    if mismatches:
-        raise QualificationError(f"Readiness identity mismatch: {mismatches}")
-    if not isinstance(payload.get("checkpoint"), str) or "/" in payload["checkpoint"]:
-        raise QualificationError("Readiness checkpoint must expose only an artifact filename.")
-    if not isinstance(payload.get("postprocessing"), dict):
-        raise QualificationError("Readiness did not expose locked postprocessing settings.")
+def verify_ready(payload: dict[str, Any]) -> None:
+    if payload.get("status") != "ready" or payload.get("ready") is not True:
+        raise QualificationError(f"Readiness check failed: {payload}")
+    if set(payload) != {"status", "ready"}:
+        raise QualificationError(
+            f"Readiness response exposed unexpected fields: {sorted(payload)}"
+        )
 
 
 def verify_analysis(
@@ -111,6 +103,13 @@ def verify_analysis(
     mismatches = [key for key, value in expected.items() if provenance.get(key) != value]
     if mismatches:
         raise QualificationError(f"Analysis provenance mismatch: {mismatches}")
+    checkpoint_name = provenance.get("checkpoint_name")
+    if not isinstance(checkpoint_name, str) or not checkpoint_name or "/" in checkpoint_name:
+        raise QualificationError("Analysis checkpoint_name must expose only an artifact filename.")
+    if not isinstance(provenance.get("settings"), dict):
+        raise QualificationError(
+            "Analysis provenance did not expose locked postprocessing settings."
+        )
     if not isinstance(receipt, dict) or not isinstance(receipt.get("sequence"), int):
         raise QualificationError("Analysis has no valid audit receipt.")
     for key in ("record_sha256", "previous_record_sha256"):
@@ -162,7 +161,7 @@ def execute(args: argparse.Namespace) -> dict[str, Any]:
         ready = client.get("/api/ready")
         require_status(ready, 200, "Readiness")
         require_security_headers(ready)
-        verify_ready(object_payload(ready, "Readiness"), args.release_id, args.checkpoint_sha256)
+        verify_ready(object_payload(ready, "Readiness"))
 
         unauthenticated = client.post("/api/analyze", data=form, files=files)
         require_status(unauthenticated, 401, "Unauthenticated analysis")

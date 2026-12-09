@@ -9,7 +9,7 @@ research-use safety boundary.
 "Best" is defined by measured gates, not a single headline number:
 
 - primary model quality: official three-fold binary PQ and multiclass PQ;
-- secondary quality: detection F1, AJI, Dice, per-tissue worst-case PQ, and calibration;
+- secondary quality: detection F1, classic AJI, AJI+, Dice, per-tissue worst-case PQ, and calibration;
 - generalization: external-dataset performance without target-set tuning;
 - performance: patches or megapixels per second, peak memory, and WSI completion time;
 - reproducibility: three seeds, immutable manifests, exact configs, hashes, and confidence
@@ -19,7 +19,7 @@ research-use safety boundary.
 
 ## Current Position
 
-The reproduced baseline reaches Dice 0.8248, IoU 0.7181, AJI 0.4811, PQ 0.3971, detection F1
+The reproduced baseline reaches Dice 0.8248, IoU 0.7181, AJI+ 0.4811, PQ 0.3971, detection F1
 0.5178, and segmentation quality 0.7365 on one held-out fold. Its main failure is detection and
 separation, not the shape quality of correctly matched nuclei.
 

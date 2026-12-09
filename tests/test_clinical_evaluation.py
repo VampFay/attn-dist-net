@@ -3,13 +3,17 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
 
 from scripts.evaluate_clinical_predictions import REQUIRED_MANIFEST_FIELDS, execute
 from src.clinical_evaluation import (
+    clustered_confidence_intervals,
+    estimate_statistics,
     evaluate_region,
     failed_region,
     summarize_evidence,
@@ -169,3 +173,81 @@ def test_controlled_prediction_evaluator_writes_auditable_outputs(tmp_path: Path
     persisted = json.loads((output / "summary.json").read_text(encoding="utf-8"))
     assert persisted["summary"]["denominators"]["patients"] == 1
     assert persisted["controlled_input_hashes"][0]["truth_sha256"]
+
+
+def test_clustered_bootstrap_succeeds_with_multiple_patients_per_site() -> None:
+    truth = np.zeros((4, 4), dtype=np.int32)
+    truth[1:3, 1:3] = 1
+    missed = np.zeros_like(truth)
+    rows = [
+        evaluate_region(
+            truth, truth, hierarchy("REG-1A", "PAT-1", "SITE-1"), {"tissue_type": "lung"}
+        )[0].to_row(),
+        evaluate_region(
+            truth, missed, hierarchy("REG-1B", "PAT-1", "SITE-1"), {"tissue_type": "lung"}
+        )[0].to_row(),
+        evaluate_region(
+            truth, truth, hierarchy("REG-2A", "PAT-2", "SITE-1"), {"tissue_type": "lung"}
+        )[0].to_row(),
+        evaluate_region(
+            truth, truth, hierarchy("REG-3A", "PAT-3", "SITE-1"), {"tissue_type": "breast"}
+        )[0].to_row(),
+        evaluate_region(
+            truth, truth, hierarchy("REG-4A", "PAT-4", "SITE-2"), {"tissue_type": "breast"}
+        )[0].to_row(),
+        evaluate_region(
+            truth, truth, hierarchy("REG-5A", "PAT-5", "SITE-2"), {"tissue_type": "breast"}
+        )[0].to_row(),
+    ]
+
+    summary = summarize_evidence(
+        rows, subgroup_fields=("tissue_type",), bootstrap_samples=40, seed=42
+    )
+
+    assert summary["denominators"] == {
+        "sites": 2,
+        "patients": 5,
+        "slides": 5,
+        "regions": 6,
+        "evaluable_regions": 6,
+        "reference_objects": 6,
+        "predicted_objects": 5,
+    }
+    ci_low, ci_high = summary["statistics"]["patient_macro_aji"]["ci95"]
+    assert np.isfinite(ci_low) and np.isfinite(ci_high)
+    assert 0.0 <= ci_low <= ci_high <= 1.0
+
+
+def test_clustered_bootstrap_preserves_duplicate_patient_draw_weights() -> None:
+    truth = np.zeros((5, 5), dtype=np.int32)
+    truth[0:2, 0:2] = 1
+    overcounted = np.zeros_like(truth)
+    overcounted[2:4, 0:2] = 1
+    overcounted[2:4, 3:5] = 2
+
+    rows = [
+        evaluate_region(truth, overcounted, hierarchy("REG-1A", "PAT-1", "SITE-1"))[0].to_row(),
+        evaluate_region(truth, overcounted, hierarchy("REG-1B", "PAT-1", "SITE-1"))[0].to_row(),
+        evaluate_region(truth, truth, hierarchy("REG-2A", "PAT-2", "SITE-1"))[0].to_row(),
+        evaluate_region(truth, truth, hierarchy("REG-3A", "PAT-3", "SITE-1"))[0].to_row(),
+    ]
+    observed_pat1_draws: list[int] = []
+
+    def check_weighted_replicate(sampled_rows: Sequence[Mapping[str, Any]]) -> dict[str, float]:
+        stats = estimate_statistics(sampled_rows)
+        pat1_rows = sum(1 for row in sampled_rows if row["specimen_id"] == "SPEC-PAT-1")
+        assert pat1_rows % 2 == 0
+        pat1_draws = pat1_rows // 2
+        observed_pat1_draws.append(pat1_draws)
+        assert len({str(row["patient_id"]) for row in sampled_rows}) == 3
+        assert stats["patient_macro_aji"] == pytest.approx((3 - pat1_draws) / 3)
+        assert stats["patient_mean_signed_count_error"] == pytest.approx((2 * pat1_draws) / 3)
+        assert stats["patient_mean_relative_count_error"] == pytest.approx(pat1_draws / 3)
+        return stats
+
+    intervals = clustered_confidence_intervals(
+        rows, samples=30, seed=42, statistic=check_weighted_replicate
+    )
+
+    assert any(draws >= 2 for draws in observed_pat1_draws)
+    assert np.isfinite(intervals["patient_macro_aji"]["estimate"])

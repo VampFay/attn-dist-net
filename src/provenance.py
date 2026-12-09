@@ -86,9 +86,13 @@ class AnalysisProvenance:
 
 
 def canonical_json(value: dict[str, Any]) -> bytes:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode(
-        "utf-8"
-    )
+    return json.dumps(
+        value,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+    ).encode("utf-8")
 
 
 @dataclass(frozen=True)
@@ -132,12 +136,15 @@ class AuditStore:
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
             raise AuditIntegrityError("Audit chain head is unreadable or invalid.") from error
         if (
-            payload.get("schema_version") != AUDIT_SCHEMA_VERSION
-            or not isinstance(payload.get("sequence"), int)
+            not isinstance(payload, dict)
+            or type(payload.get("schema_version")) is not int
+            or payload.get("schema_version") != AUDIT_SCHEMA_VERSION
+            or type(payload.get("sequence")) is not int
+            or payload["sequence"] < 1
             or not isinstance(payload.get("record_sha256"), str)
         ):
             raise AuditIntegrityError("Audit chain head has an invalid schema.")
-        return payload["sequence"], payload["record_sha256"]
+        return int(payload["sequence"]), str(payload["record_sha256"])
 
     def _verify_chain_unlocked(self) -> tuple[int, str | None]:
         previous: str | None = None
@@ -160,9 +167,16 @@ class AuditStore:
                 raise AuditIntegrityError(
                     f"Audit record is not valid JSON: {record.name}"
                 ) from error
-            if payload.get("schema_version") != AUDIT_SCHEMA_VERSION:
+            if (
+                not isinstance(payload, dict)
+                or type(payload.get("schema_version")) is not int
+                or payload.get("schema_version") != AUDIT_SCHEMA_VERSION
+            ):
                 raise AuditIntegrityError(f"Audit record schema is invalid: {record.name}")
-            if payload.get("sequence") != expected_sequence:
+            if (
+                type(payload.get("sequence")) is not int
+                or payload.get("sequence") != expected_sequence
+            ):
                 raise AuditIntegrityError(f"Audit record sequence is invalid: {record.name}")
             if payload.get("previous_record_sha256") != previous:
                 raise AuditIntegrityError(f"Audit chain is broken at: {record.name}")
@@ -208,6 +222,15 @@ class AuditStore:
             _, chain_head = self._verify_chain_unlocked()
             self._probe_writable()
             return chain_head
+
+    def check_accessible(self) -> str | None:
+        """Verify audit directory writability and head schema in O(1) without disk writes."""
+        if not self.directory.is_dir():
+            raise AuditIntegrityError("Audit directory does not exist.")
+        if not os.access(self.directory, os.R_OK | os.W_OK | os.X_OK):
+            raise PermissionError("Audit directory is not writable.")
+        head = self._read_head()
+        return head[1] if head is not None else None
 
     def _probe_writable(self) -> None:
         probe = self.directory / f".{uuid4()}.probe"

@@ -3,7 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
-from scipy.ndimage import gaussian_filter, label, maximum_filter
+from scipy.ndimage import gaussian_filter, label, maximum_filter, maximum_position
+from scipy.ndimage import maximum as ndimage_maximum
 from skimage.segmentation import watershed
 
 
@@ -47,10 +48,21 @@ def _validate_maps(
     return mask, distance
 
 
-def _remove_small_components(foreground: np.ndarray, min_size: int) -> np.ndarray:
+def _filter_components(
+    foreground: np.ndarray, min_size: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     components, _ = label(foreground)
     component_sizes = np.bincount(components.ravel())
-    return np.asarray(foreground & (component_sizes[components] >= min_size), dtype=bool)
+    keep = component_sizes >= min_size
+    keep[0] = False
+    filtered = np.asarray(keep[components], dtype=bool)
+    kept_ids = np.flatnonzero(keep)
+    return filtered, components, kept_ids
+
+
+def _remove_small_components(foreground: np.ndarray, min_size: int) -> np.ndarray:
+    filtered, _, _ = _filter_components(foreground, min_size)
+    return filtered
 
 
 def _markers_for_every_component(
@@ -58,8 +70,12 @@ def _markers_for_every_component(
     smooth_distance: np.ndarray,
     peak_threshold: float,
     peak_window_size: int,
+    components: np.ndarray | None = None,
+    component_ids: np.ndarray | None = None,
 ) -> np.ndarray:
-    components, component_count = label(foreground)
+    if components is None or component_ids is None:
+        components, component_count = label(foreground)
+        component_ids = np.arange(1, component_count + 1, dtype=np.int32)
     peaks = (
         (smooth_distance == maximum_filter(smooth_distance, size=peak_window_size))
         & (smooth_distance >= peak_threshold)
@@ -69,13 +85,17 @@ def _markers_for_every_component(
 
     # A global fallback is unsafe: if one component has a qualifying peak, every
     # disconnected component without one would otherwise be omitted by watershed.
-    for component_id in range(1, component_count + 1):
-        component = components == component_id
-        if np.any(markers[component]):
-            continue
-        marker_count += 1
-        candidate = np.where(component, smooth_distance, -np.inf)
-        markers.flat[int(np.argmax(candidate))] = marker_count
+    if component_ids.size:
+        has_marker = (
+            np.asarray(ndimage_maximum(markers, labels=components, index=component_ids)) > 0
+        )
+        missing_ids = component_ids[~has_marker]
+        if missing_ids.size:
+            positions = maximum_position(
+                smooth_distance, labels=components, index=missing_ids.tolist()
+            )
+            for offset, (row, col) in enumerate(positions, start=1):
+                markers[int(row), int(col)] = marker_count + offset
     return np.asarray(markers, dtype=np.int32)
 
 
@@ -96,7 +116,9 @@ def postprocess_instances(
         peak_window_size,
     )
     mask, distance = _validate_maps(mask_probability, distance_map)
-    foreground = _remove_small_components(mask >= settings.mask_threshold, settings.min_size)
+    foreground, components, component_ids = _filter_components(
+        mask >= settings.mask_threshold, settings.min_size
+    )
     if not foreground.any():
         return np.zeros(foreground.shape, dtype=np.int32)
 
@@ -108,6 +130,16 @@ def postprocess_instances(
         smooth_distance,
         settings.peak_threshold,
         settings.peak_window_size,
+        components=components,
+        component_ids=component_ids,
     )
-    instances = watershed(-smooth_distance, markers, mask=foreground)
-    return np.asarray(instances, dtype=np.int32)
+    rows, cols = np.nonzero(foreground)
+    y0, y1 = int(rows.min()), int(rows.max()) + 1
+    x0, x1 = int(cols.min()), int(cols.max()) + 1
+    instances = np.zeros(foreground.shape, dtype=np.int32)
+    instances[y0:y1, x0:x1] = watershed(
+        -smooth_distance[y0:y1, x0:x1],
+        markers[y0:y1, x0:x1],
+        mask=foreground[y0:y1, x0:x1],
+    )
+    return instances

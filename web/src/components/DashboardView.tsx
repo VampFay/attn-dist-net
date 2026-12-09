@@ -51,14 +51,42 @@ function downloadBase64(base64: string, mime: string, filename: string): void {
 }
 
 function MetricBars({values, color}: {values: number[]; color: string}) {
-  const sample = values.slice(0, 28);
-  const max = Math.max(...sample, 1);
+  if (values.length === 0) {
+    return (
+      <div className="absolute inset-x-1 bottom-5 top-1 flex items-center justify-center font-mono text-[8px] text-zinc-600">
+        No data
+      </div>
+    );
+  }
+  const bins = 16;
+  const min = Math.min(...values);
+  const max = Math.max(...values);
+  const span = max - min;
+  const counts = Array.from({length: bins}, () => 0);
+  for (const value of values) {
+    const idx = span > 0 ? Math.min(bins - 1, Math.floor(((value - min) / span) * bins)) : 0;
+    counts[idx] += 1;
+  }
+  const peakCount = Math.max(...counts, 1);
   return (
-    <div className="absolute inset-x-1 bottom-5 top-1 flex items-end gap-px overflow-hidden">
-      {sample.map((value, index) => <span key={index} className={cn('min-w-0 flex-1 opacity-80', color)} style={{height: `${Math.max(4, (value / max) * 100)}%`}} />)}
+    <div
+      className="absolute inset-x-1 bottom-5 top-1 flex items-end gap-px overflow-hidden"
+      aria-label={`Distribution histogram across ${values.length} instances`}
+    >
+      {counts.map((count, index) => (
+        <span
+          key={index}
+          className={cn('min-w-0 flex-1 opacity-80', color)}
+          style={{height: `${count > 0 ? Math.max(8, (count / peakCount) * 100) : 0}%`}}
+          title={`${count} nuclei`}
+        />
+      ))}
     </div>
   );
 }
+
+type SortKey = 'instance_id' | 'area_px' | 'perimeter_px' | 'eccentricity';
+const PAGE_SIZE = 100;
 
 export function DashboardView({result, sourceUrl, caseId, fileName, health, onReset}: DashboardViewProps) {
   const [activeView, setActiveView] = useState<ResultView>('overlay');
@@ -66,6 +94,10 @@ export function DashboardView({result, sourceUrl, caseId, fileName, health, onRe
   const [rotation, setRotation] = useState(0);
   const [dimensions, setDimensions] = useState('');
   const [showMobileSettings, setShowMobileSettings] = useState(false);
+  const [sortKey, setSortKey] = useState<SortKey>('instance_id');
+  const [sortAsc, setSortAsc] = useState(true);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [page, setPage] = useState(0);
 
   const views = useMemo(
     () => result.images.tta_disagreement
@@ -78,7 +110,28 @@ export function DashboardView({result, sourceUrl, caseId, fileName, health, onRe
   const areas = useMemo(() => result.measurements.map((row) => row.area_px), [result.measurements]);
   const perimeters = useMemo(() => result.measurements.map((row) => row.perimeter_px), [result.measurements]);
   const eccentricities = useMemo(() => result.measurements.map((row) => row.eccentricity), [result.measurements]);
+  const filteredMeasurements = useMemo(() => {
+    const query = searchQuery.trim();
+    const base = query
+      ? result.measurements.filter((row) => String(row.instance_id).includes(query))
+      : result.measurements;
+    const sorted = [...base].sort((a, b) => (sortAsc ? a[sortKey] - b[sortKey] : b[sortKey] - a[sortKey]));
+    return sorted;
+  }, [result.measurements, searchQuery, sortKey, sortAsc]);
+  const totalPages = Math.max(1, Math.ceil(filteredMeasurements.length / PAGE_SIZE));
+  const safePage = Math.min(page, totalPages - 1);
+  const pageRows = filteredMeasurements.slice(safePage * PAGE_SIZE, (safePage + 1) * PAGE_SIZE);
   const exportPrefix = caseId.replace(/[^a-z0-9_-]+/gi, '-').toLowerCase() || 'attn-dist';
+
+  function toggleSort(nextKey: SortKey) {
+    setPage(0);
+    if (sortKey === nextKey) {
+      setSortAsc((prev) => !prev);
+    } else {
+      setSortKey(nextKey);
+      setSortAsc(nextKey === 'instance_id');
+    }
+  }
 
   return (
     <motion.div initial={{opacity: 0}} animate={{opacity: 1}} className="h-full w-full overflow-y-auto bg-[#090a0c] text-zinc-300 xl:overflow-hidden">
@@ -236,27 +289,72 @@ export function DashboardView({result, sourceUrl, caseId, fileName, health, onRe
                 <div className="rounded border border-white/5 bg-black/20 p-2"><dt className="text-[9px] uppercase text-zinc-600">Mean area</dt><dd className="mt-1 font-mono text-xs text-zinc-300">{result.metrics.mean_area_px.toFixed(2)} px^2</dd></div>
                 <div className="rounded border border-white/5 bg-black/20 p-2"><dt className="text-[9px] uppercase text-zinc-600">TTA disagreement</dt><dd className="mt-1 font-mono text-xs text-zinc-300">{result.metrics.mean_tta_disagreement === null ? 'Not calculated' : result.metrics.mean_tta_disagreement.toFixed(5)}</dd></div>
               </dl>
+              {result.qc && (
+                <div className="mt-2 rounded border border-white/5 bg-black/20 p-2 font-mono text-[9px]">
+                  <div className="flex items-center justify-between text-zinc-500">
+                    <span>PRE-ANALYTIC QC</span>
+                    <span className={result.qc.flags.length ? 'text-amber-300' : 'text-emerald-400'}>
+                      {result.qc.flags.length ? result.qc.flags.join(', ') : 'PASS'}
+                    </span>
+                  </div>
+                  <div className="mt-1 text-zinc-500">
+                    Blur var: {result.qc.laplacian_variance} · Blank: {(result.qc.blank_glass_fraction * 100).toFixed(0)}%
+                  </div>
+                </div>
+              )}
             </div>
           </section>
 
           <section className="overflow-hidden rounded-md border border-white/10 bg-[#121317]">
             <header className="flex items-center justify-between border-b border-white/10 px-3 py-2"><h2 className="text-[10px] font-bold uppercase text-zinc-400">Morphological metrics</h2><Activity className="h-3.5 w-3.5 text-zinc-600" /></header>
             <div className="p-3">
-              <div className="mb-3 flex items-center justify-between"><strong className="font-mono text-xs text-zinc-300">INSTANCE DISTRIBUTIONS</strong><span className="text-[9px] uppercase text-zinc-600">First 28 instances</span></div>
+              <div className="mb-3 flex items-center justify-between"><strong className="font-mono text-xs text-zinc-300">INSTANCE HISTOGRAMS</strong><span className="text-[9px] uppercase text-zinc-500">All {result.measurements.length.toLocaleString()} instances</span></div>
               <div className="grid h-28 grid-cols-3 gap-2">
-                <div className="relative border-b border-l border-white/10"><MetricBars values={areas} color="bg-blue-500" /><span className="absolute inset-x-0 bottom-1 text-center font-mono text-[8px] uppercase text-zinc-600">Area</span></div>
-                <div className="relative border-b border-l border-white/10"><MetricBars values={perimeters} color="bg-fuchsia-500" /><span className="absolute inset-x-0 bottom-1 text-center font-mono text-[8px] uppercase text-zinc-600">Perimeter</span></div>
-                <div className="relative border-b border-l border-white/10"><MetricBars values={eccentricities} color="bg-amber-400" /><span className="absolute inset-x-0 bottom-1 text-center font-mono text-[8px] uppercase text-zinc-600">Eccentricity</span></div>
+                <div className="relative border-b border-l border-white/10"><MetricBars values={areas} color="bg-blue-500" /><span className="absolute inset-x-0 bottom-1 text-center font-mono text-[8px] uppercase text-zinc-500">Area</span></div>
+                <div className="relative border-b border-l border-white/10"><MetricBars values={perimeters} color="bg-fuchsia-500" /><span className="absolute inset-x-0 bottom-1 text-center font-mono text-[8px] uppercase text-zinc-500">Perimeter</span></div>
+                <div className="relative border-b border-l border-white/10"><MetricBars values={eccentricities} color="bg-amber-400" /><span className="absolute inset-x-0 bottom-1 text-center font-mono text-[8px] uppercase text-zinc-500">Eccentricity</span></div>
               </div>
             </div>
           </section>
 
           <section className="overflow-hidden rounded-md border border-white/10 bg-[#121317]">
-            <header className="flex items-center justify-between border-b border-white/10 px-3 py-2"><h2 className="text-[10px] font-bold uppercase text-zinc-400">Instance measurements</h2><TableProperties className="h-3.5 w-3.5 text-zinc-600" /></header>
+            <header className="flex items-center justify-between gap-2 border-b border-white/10 px-3 py-2">
+              <h2 className="text-[10px] font-bold uppercase text-zinc-400">Instance measurements</h2>
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(event) => { setSearchQuery(event.target.value); setPage(0); }}
+                  placeholder="Filter ID"
+                  aria-label="Filter instances by ID"
+                  className="w-20 rounded border border-white/10 bg-[#0d0e11] px-1.5 py-0.5 font-mono text-[9px] text-zinc-300 placeholder:text-zinc-600"
+                />
+                <TableProperties className="h-3.5 w-3.5 text-zinc-600" />
+              </div>
+            </header>
             <div className="max-h-48 overflow-auto">
-              <table className="w-full border-collapse font-mono text-[9px]"><thead className="sticky top-0 bg-[#17181d] text-zinc-600"><tr><th className="px-3 py-2 text-left">ID</th><th className="px-2 py-2 text-right">AREA</th><th className="px-2 py-2 text-right">PERIM.</th><th className="px-3 py-2 text-right">ECC.</th></tr></thead><tbody>{result.measurements.slice(0, 100).map((row) => <tr key={row.instance_id} className="border-t border-white/5 text-zinc-400"><td className="px-3 py-2">{row.instance_id}</td><td className="px-2 py-2 text-right">{row.area_px}</td><td className="px-2 py-2 text-right">{row.perimeter_px.toFixed(1)}</td><td className="px-3 py-2 text-right">{row.eccentricity.toFixed(3)}</td></tr>)}</tbody></table>
-              {result.measurements.length === 0 && <p className="p-5 text-center text-[10px] text-zinc-600">No instances met the configured thresholds.</p>}
+              <table className="w-full border-collapse font-mono text-[9px]">
+                <thead className="sticky top-0 bg-[#17181d] text-zinc-400">
+                  <tr>
+                    <th scope="col" className="px-3 py-2 text-left"><button type="button" onClick={() => toggleSort('instance_id')} className="hover:text-white">ID</button></th>
+                    <th scope="col" className="px-2 py-2 text-right"><button type="button" onClick={() => toggleSort('area_px')} className="hover:text-white">AREA</button></th>
+                    <th scope="col" className="px-2 py-2 text-right"><button type="button" onClick={() => toggleSort('perimeter_px')} className="hover:text-white">PERIM.</button></th>
+                    <th scope="col" className="px-3 py-2 text-right"><button type="button" onClick={() => toggleSort('eccentricity')} className="hover:text-white">ECC.</button></th>
+                  </tr>
+                </thead>
+                <tbody>{pageRows.map((row) => <tr key={row.instance_id} className="border-t border-white/5 text-zinc-400"><td className="px-3 py-2">{row.instance_id}</td><td className="px-2 py-2 text-right">{row.area_px}</td><td className="px-2 py-2 text-right">{row.perimeter_px.toFixed(1)}</td><td className="px-3 py-2 text-right">{row.eccentricity.toFixed(3)}</td></tr>)}</tbody>
+              </table>
+              {filteredMeasurements.length === 0 && <p className="p-5 text-center text-[10px] text-zinc-600">No instances met the configured thresholds.</p>}
             </div>
+            {filteredMeasurements.length > PAGE_SIZE && (
+              <div className="flex items-center justify-between border-t border-white/10 px-3 py-1.5 font-mono text-[9px] text-zinc-400">
+                <span>Page {safePage + 1}/{totalPages} ({filteredMeasurements.length})</span>
+                <div className="flex gap-1.5">
+                  <button type="button" disabled={safePage === 0} onClick={() => setPage((p) => Math.max(0, p - 1))} className="rounded border border-white/10 px-2 py-0.5 disabled:opacity-40">Prev</button>
+                  <button type="button" disabled={safePage + 1 >= totalPages} onClick={() => setPage((p) => Math.min(totalPages - 1, p + 1))} className="rounded border border-white/10 px-2 py-0.5 disabled:opacity-40">Next</button>
+                </div>
+              </div>
+            )}
           </section>
 
           {result.images.tta_disagreement && <section className="overflow-hidden rounded-md border border-white/10 bg-[#121317]">
@@ -266,7 +364,12 @@ export function DashboardView({result, sourceUrl, caseId, fileName, health, onRe
 
           <section className="mb-4 overflow-hidden rounded-md border border-white/10 bg-[#121317]">
             <header className="border-b border-white/10 px-3 py-2"><h2 className="text-[10px] font-bold uppercase text-zinc-400">Report generation</h2></header>
-            <div className="grid grid-cols-3 gap-2 p-3"><button className="flex items-center justify-center gap-2 rounded border border-white/10 bg-[#1c1d22] px-2 py-2 text-[9px] font-bold uppercase text-zinc-300 hover:bg-[#25262c]" type="button" onClick={() => downloadBase64(result.downloads.csv, 'text/csv', `${exportPrefix}-measurements.csv`)}><Download className="h-3.5 w-3.5" />CSV</button><button className="flex items-center justify-center gap-2 rounded border border-zinc-700 bg-zinc-800 px-2 py-2 text-[9px] font-bold uppercase text-white hover:bg-zinc-700" type="button" onClick={() => downloadBase64(result.downloads.pdf, 'application/pdf', `${exportPrefix}-report.pdf`)}><FileText className="h-3.5 w-3.5" />PDF</button><button className="flex items-center justify-center gap-2 rounded border border-white/10 bg-[#1c1d22] px-2 py-2 text-[9px] font-bold uppercase text-zinc-300 hover:bg-[#25262c]" type="button" onClick={() => downloadBase64(result.downloads.provenance_json, 'application/json', `${exportPrefix}-provenance.json`)}><Download className="h-3.5 w-3.5" />Proof</button></div>
+            <div className="grid grid-cols-2 gap-2 p-3 sm:grid-cols-4">
+              <button className="flex items-center justify-center gap-1.5 rounded border border-white/10 bg-[#1c1d22] px-2 py-2 text-[9px] font-bold uppercase text-zinc-300 hover:bg-[#25262c]" type="button" onClick={() => downloadBase64(result.downloads.csv, 'text/csv', `${exportPrefix}-measurements.csv`)}><Download className="h-3.5 w-3.5" />CSV</button>
+              {result.downloads.geojson && <button className="flex items-center justify-center gap-1.5 rounded border border-white/10 bg-[#1c1d22] px-2 py-2 text-[9px] font-bold uppercase text-zinc-300 hover:bg-[#25262c]" type="button" onClick={() => downloadBase64(result.downloads.geojson!, 'application/geo+json', `${exportPrefix}-nuclei.geojson`)}><Download className="h-3.5 w-3.5" />GeoJSON</button>}
+              <button className="flex items-center justify-center gap-1.5 rounded border border-zinc-700 bg-zinc-800 px-2 py-2 text-[9px] font-bold uppercase text-white hover:bg-zinc-700" type="button" onClick={() => downloadBase64(result.downloads.pdf, 'application/pdf', `${exportPrefix}-report.pdf`)}><FileText className="h-3.5 w-3.5" />PDF</button>
+              <button className="flex items-center justify-center gap-1.5 rounded border border-white/10 bg-[#1c1d22] px-2 py-2 text-[9px] font-bold uppercase text-zinc-300 hover:bg-[#25262c]" type="button" onClick={() => downloadBase64(result.downloads.provenance_json, 'application/json', `${exportPrefix}-provenance.json`)}><Download className="h-3.5 w-3.5" />Proof</button>
+            </div>
           </section>
         </aside>
       </div>

@@ -115,7 +115,9 @@ def test_analysis_returns_verifiable_provenance(monkeypatch) -> None:
     assert payload["provenance"]["checkpoint_sha256"] == "b" * 64
     assert payload["metrics"]["mean_tta_disagreement"] is None
     assert payload["images"]["tta_disagreement"] is None
+    assert payload["downloads"]["geojson"]
     assert payload["downloads"]["provenance_json"]
+    assert "flags" in payload["qc"]
 
 
 def test_controlled_mode_requires_authentication(monkeypatch, tmp_path) -> None:

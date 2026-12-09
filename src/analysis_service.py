@@ -13,7 +13,14 @@ from PIL import Image
 from src.inference import AttnDistInference, PostprocessConfig
 from src.input_validation import DecodedImage
 from src.provenance import AnalysisProvenance, AuditStore
-from src.reporting import analysis_pdf, build_artifacts, measurements_csv
+from src.qc import assess_image_qc
+from src.reporting import (
+    analysis_pdf,
+    build_artifacts,
+    measurements_csv,
+    measurements_geojson,
+    spatial_morphology,
+)
 from src.runtime import RuntimeConfig, sha256_bytes
 
 INFERENCE_LOCK = Lock()
@@ -118,6 +125,8 @@ def perform_analysis(
             peak_window_size=postprocessing.peak_window_size,
         )
     artifacts = build_artifacts(decoded.pixels, result["instances"])
+    qc_report = assess_image_qc(decoded.pixels)
+    spatial = spatial_morphology(decoded.pixels, result["instances"])
     count = len(artifacts.measurements)
     mean_area = (
         float(np.mean([row["area_px"] for row in artifacts.measurements])) if count else 0.0
@@ -140,8 +149,20 @@ def perform_analysis(
         settings=settings,
     )
     csv_content = measurements_csv(artifacts.measurements)
+    geojson_content = measurements_geojson(
+        result["instances"],
+        artifacts.measurements,
+        provenance,
+        qc=qc_report,
+        spatial=spatial,
+    )
     pdf_content = analysis_pdf(
-        decoded.pixels, artifacts.overlay, result["mask"], count, provenance
+        decoded.pixels,
+        artifacts.overlay,
+        result["mask"],
+        count,
+        provenance,
+        qc=qc_report,
     )
     audit_receipt = audit_analysis(
         config,
@@ -158,6 +179,7 @@ def perform_analysis(
         "provenance": provenance.as_dict(),
         "audit_receipt": audit_receipt,
         "settings": settings,
+        "qc": qc_report,
         "metrics": {
             "nucleus_count": count,
             "mean_area_px": mean_area,
@@ -179,6 +201,7 @@ def perform_analysis(
         "measurements": artifacts.measurements,
         "downloads": {
             "csv": base64.b64encode(csv_content).decode("ascii"),
+            "geojson": base64.b64encode(geojson_content).decode("ascii"),
             "pdf": base64.b64encode(pdf_content).decode("ascii"),
             "provenance_json": base64.b64encode(provenance.to_json()).decode("ascii"),
         },

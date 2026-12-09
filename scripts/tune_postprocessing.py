@@ -4,8 +4,10 @@ import argparse
 import hashlib
 import itertools
 import json
+import os
 import shutil
 import time
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -156,13 +158,49 @@ def build_prediction_cache(
     )
     np.save(cache_dir / "indices.npy", validation_ids)
     engine = AttnDistInference.from_checkpoint(checkpoint, select_device())
-    for position, index in enumerate(tqdm(validation_ids, desc="validation inference")):
-        prediction = engine.predict_maps(images[index], use_tta=use_tta)
-        masks[position] = prediction["mask"]
-        distances[position] = prediction["dist_map"]
+    batch_size = 8
+    for offset in tqdm(range(0, len(validation_ids), batch_size), desc="validation inference"):
+        chunk_ids = validation_ids[offset : offset + batch_size]
+        predictions = engine.predict_maps_batch(
+            [images[int(index)] for index in chunk_ids], use_tta=use_tta, batch_size=batch_size
+        )
+        for local_idx, prediction in enumerate(predictions):
+            position = offset + local_idx
+            masks[position] = prediction["mask"]
+            distances[position] = prediction["dist_map"]
     masks.flush()
     distances.flush()
     atomic_json(cache_dir / "metadata.json", identity)
+
+
+_WORKER_STATE: dict[str, Any] = {}
+
+
+def _init_worker(
+    cache_dir: str,
+    instances_path: str,
+    validation_ids: np.ndarray,
+    positions: np.ndarray,
+    include_aji: bool,
+) -> None:
+    _WORKER_STATE["masks"] = np.load(Path(cache_dir) / "masks.npy", mmap_mode="r")
+    _WORKER_STATE["distances"] = np.load(Path(cache_dir) / "distances.npy", mmap_mode="r")
+    _WORKER_STATE["instances"] = np.load(instances_path, mmap_mode="r")
+    _WORKER_STATE["validation_ids"] = validation_ids
+    _WORKER_STATE["positions"] = positions
+    _WORKER_STATE["include_aji"] = include_aji
+
+
+def _worker_score(settings: PostprocessConfig) -> dict[str, float]:
+    return score_settings(
+        settings,
+        _WORKER_STATE["positions"],
+        _WORKER_STATE["masks"],
+        _WORKER_STATE["distances"],
+        _WORKER_STATE["instances"],
+        _WORKER_STATE["validation_ids"],
+        include_aji=bool(_WORKER_STATE["include_aji"]),
+    )
 
 
 def score_settings(
@@ -172,6 +210,8 @@ def score_settings(
     distances: np.ndarray,
     instances: np.ndarray,
     validation_ids: np.ndarray,
+    *,
+    include_aji: bool = True,
 ) -> dict[str, float]:
     totals = {
         "dice": 0.0,
@@ -196,8 +236,9 @@ def score_settings(
         instance_metrics = calculate_instance_metrics(truth, prediction)
         semantic = calculate_metrics(truth > 0, masks[position] >= settings.mask_threshold)
         totals["dice"] += semantic["Dice"]
-        totals["aji"] += instance_metrics.aji
-        totals["aji_plus"] += instance_metrics.aji_plus
+        if include_aji:
+            totals["aji"] += instance_metrics.aji
+            totals["aji_plus"] += instance_metrics.aji_plus
         totals["pq"] += instance_metrics.pq
         totals["detection_f1"] += instance_metrics.detection_f1
         totals["sq"] += instance_metrics.segmentation_quality
@@ -246,13 +287,19 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--min-sizes", type=parse_ints, default=parse_ints("5,10,20,30"))
     parser.add_argument("--gaussian-sigmas", type=parse_floats, default=[1.0])
     parser.add_argument("--peak-window-sizes", type=parse_ints, default=[7])
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=min(max(1, (os.cpu_count() or 1) // 2), 4),
+        help="Worker processes for coarse grid scoring",
+    )
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
-    if args.search_samples < 1 or args.finalists < 1:
-        raise ValueError("Search samples and finalist count must be positive")
+    if args.search_samples < 1 or args.finalists < 1 or args.workers < 1:
+        raise ValueError("Search samples, finalist count, and workers must be positive")
     config = Config()
     images = np.load(config.data_dir / "images.npy", mmap_mode="r")
     instances = np.load(config.data_dir / "instances.npy", mmap_mode="r")
@@ -278,10 +325,34 @@ def main() -> None:
             args.peak_window_sizes,
         )
     ]
-    coarse = [
-        score_settings(settings, positions, masks, distances, instances, validation_ids)
-        for settings in tqdm(grid, desc="coarse search")
-    ]
+    if args.workers > 1 and len(grid) > 1:
+        with ProcessPoolExecutor(
+            max_workers=args.workers,
+            initializer=_init_worker,
+            initargs=(
+                str(args.cache),
+                str(config.data_dir / "instances.npy"),
+                validation_ids,
+                positions,
+                False,
+            ),
+        ) as executor:
+            coarse = list(
+                tqdm(executor.map(_worker_score, grid), total=len(grid), desc="coarse search")
+            )
+    else:
+        coarse = [
+            score_settings(
+                settings,
+                positions,
+                masks,
+                distances,
+                instances,
+                validation_ids,
+                include_aji=False,
+            )
+            for settings in tqdm(grid, desc="coarse search")
+        ]
     coarse.sort(key=rank_key)
     baseline = PostprocessConfig()
     finalist_settings = [

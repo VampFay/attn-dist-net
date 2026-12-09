@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import io
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -24,15 +24,19 @@ class AttnDistInference:
         overlap: int = 64,
         postprocess: PostprocessConfig | None = None,
         distance_activation: Literal["identity", "sigmoid"] = "identity",
+        tile_batch_size: int = 8,
     ) -> None:
         if overlap < 0 or overlap >= tile_size:
             raise ValueError("Overlap must be non-negative and smaller than tile size")
+        if tile_batch_size < 1:
+            raise ValueError("Tile batch size must be positive")
         if distance_activation not in {"identity", "sigmoid"}:
             raise ValueError(f"Unsupported distance activation: {distance_activation}")
         self.model = model.to(device).eval()
         self.device = torch.device(device)
         self.tile_size = tile_size
         self.overlap = overlap
+        self.tile_batch_size = tile_batch_size
         self.postprocess = postprocess or PostprocessConfig()
         self.distance_activation = distance_activation
 
@@ -131,13 +135,12 @@ class AttnDistInference:
             torch.Tensor, TF.normalize(tensor, IMAGENET_MEAN, IMAGENET_STD).unsqueeze(0)
         )
 
-    @torch.inference_mode()
-    def _predict_patch(self, image: np.ndarray, use_tta: bool) -> tuple[np.ndarray, ...]:
-        tensor = self._to_tensor(image).to(self.device)
-        height, width = image.shape[:2]
-        pad_height = (-height) % 32
-        pad_width = (-width) % 32
-        tensor = torch.nn.functional.pad(tensor, (0, pad_width, 0, pad_height))
+    @staticmethod
+    def _tta_transforms(
+        use_tta: bool,
+    ) -> list[
+        tuple[Callable[[torch.Tensor], torch.Tensor], Callable[[torch.Tensor], torch.Tensor]]
+    ]:
         transforms: list[
             tuple[Callable[[torch.Tensor], torch.Tensor], Callable[[torch.Tensor], torch.Tensor]]
         ] = [(lambda value: value, lambda value: value)]
@@ -158,7 +161,32 @@ class AttnDistInference:
                     ),
                 ]
             )
-        augmented = torch.cat([forward(tensor) for forward, _ in transforms], dim=0)
+        return transforms
+
+    @torch.inference_mode()
+    def _predict_patch_batch(
+        self, patches: Sequence[np.ndarray], use_tta: bool
+    ) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+        if not patches:
+            return []
+        shapes = [patch.shape[:2] for patch in patches]
+        max_height = max(height for height, _ in shapes)
+        max_width = max(width for _, width in shapes)
+        padded_height = max_height + (-max_height) % 32
+        padded_width = max_width + (-max_width) % 32
+        tensors = []
+        for patch in patches:
+            tensor = self._to_tensor(patch)
+            height, width = patch.shape[:2]
+            tensor = torch.nn.functional.pad(
+                tensor, (0, padded_width - width, 0, padded_height - height)
+            )
+            tensors.append(tensor)
+        batch = torch.cat(tensors, dim=0).to(self.device)
+        transforms = self._tta_transforms(use_tta)
+        num_views = len(transforms)
+        batch_size = len(patches)
+        augmented = torch.cat([forward(batch) for forward, _ in transforms], dim=0)
         output = self.model(augmented)
         mask_probabilities = torch.sigmoid(output.mask_logits)
         distance_predictions = (
@@ -166,21 +194,38 @@ class AttnDistInference:
             if self.distance_activation == "sigmoid"
             else output.distance
         )
-        masks, distances = [], []
-        for index, (_, inverse) in enumerate(transforms):
-            masks.append(
-                inverse(mask_probabilities[index : index + 1])[0, 0, :height, :width]
-                .cpu()
-                .numpy()
+        restored_masks = []
+        restored_distances = []
+        for view_index, (_, inverse) in enumerate(transforms):
+            start = view_index * batch_size
+            end = start + batch_size
+            restored_masks.append(inverse(mask_probabilities[start:end])[:, 0])
+            restored_distances.append(
+                torch.clamp(inverse(distance_predictions[start:end])[:, 0], 0.0, 1.0)
             )
-            distance = (
-                inverse(distance_predictions[index : index + 1])[0, 0, :height, :width]
-                .cpu()
-                .numpy()
+        mask_stack = torch.stack(restored_masks, dim=0)
+        dist_stack = torch.stack(restored_distances, dim=0)
+        mask_mean = mask_stack.mean(dim=0).cpu().numpy()
+        dist_mean = dist_stack.mean(dim=0).cpu().numpy()
+        mask_std = (
+            mask_stack.std(dim=0, unbiased=False).cpu().numpy()
+            if num_views > 1
+            else np.zeros_like(mask_mean)
+        )
+        results: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+        for index, (height, width) in enumerate(shapes):
+            results.append(
+                (
+                    mask_mean[index, :height, :width],
+                    dist_mean[index, :height, :width],
+                    mask_std[index, :height, :width],
+                )
             )
-            distances.append(np.clip(distance, 0.0, 1.0))
-        mask_stack = np.stack(masks)
-        return mask_stack.mean(0), np.stack(distances).mean(0), mask_stack.std(0)
+        return results
+
+    @torch.inference_mode()
+    def _predict_patch(self, image: np.ndarray, use_tta: bool) -> tuple[np.ndarray, ...]:
+        return self._predict_patch_batch([image], use_tta)[0]
 
     @staticmethod
     def _starts(length: int, tile_size: int, step: int) -> list[int]:
@@ -200,8 +245,17 @@ class AttnDistInference:
         axis = np.hanning(self.tile_size).astype(np.float32)
         blending = np.maximum(np.outer(axis, axis), 0.05)
         step = self.tile_size - self.overlap
-        for y in self._starts(height, self.tile_size, step):
-            for x in self._starts(width, self.tile_size, step):
+        coords = [
+            (y, x)
+            for y in self._starts(height, self.tile_size, step)
+            for x in self._starts(width, self.tile_size, step)
+        ]
+        patch_overridden = (
+            "_predict_patch" in self.__dict__
+            or type(self)._predict_patch is not AttnDistInference._predict_patch
+        )
+        if patch_overridden or self.tile_batch_size <= 1:
+            for y, x in coords:
                 patch = image[y : y + self.tile_size, x : x + self.tile_size]
                 predictions = self._predict_patch(patch, use_tta)
                 patch_height, patch_width = patch.shape[:2]
@@ -209,6 +263,17 @@ class AttnDistInference:
                 for total, prediction in zip(totals, predictions, strict=True):
                     total[y : y + patch_height, x : x + patch_width] += prediction * weight
                 weights[y : y + patch_height, x : x + patch_width] += weight
+        else:
+            for offset in range(0, len(coords), self.tile_batch_size):
+                chunk = coords[offset : offset + self.tile_batch_size]
+                patches = [image[y : y + self.tile_size, x : x + self.tile_size] for y, x in chunk]
+                batch_preds = self._predict_patch_batch(patches, use_tta)
+                for (y, x), patch, predictions in zip(chunk, patches, batch_preds, strict=True):
+                    patch_height, patch_width = patch.shape[:2]
+                    weight = blending[:patch_height, :patch_width]
+                    for total, prediction in zip(totals, predictions, strict=True):
+                        total[y : y + patch_height, x : x + patch_width] += prediction * weight
+                    weights[y : y + patch_height, x : x + patch_width] += weight
         return tuple(total / np.maximum(weights, 1e-6) for total in totals)
 
     def predict_full(
@@ -262,3 +327,31 @@ class AttnDistInference:
             "dist_map": distance,
             "tta_disagreement": tta_disagreement,
         }
+
+    def predict_maps_batch(
+        self,
+        images: Sequence[np.ndarray],
+        use_tta: bool = False,
+        batch_size: int = 8,
+    ) -> list[dict[str, np.ndarray]]:
+        if batch_size < 1:
+            raise ValueError("Batch size must be positive")
+        if not images:
+            return []
+        if all(
+            image.shape[0] <= self.tile_size and image.shape[1] <= self.tile_size
+            for image in images
+        ):
+            results: list[dict[str, np.ndarray]] = []
+            for offset in range(0, len(images), batch_size):
+                chunk = images[offset : offset + batch_size]
+                for mask, distance, tta in self._predict_patch_batch(chunk, use_tta):
+                    results.append(
+                        {
+                            "mask": mask,
+                            "dist_map": distance,
+                            "tta_disagreement": tta,
+                        }
+                    )
+            return results
+        return [self.predict_maps(image, use_tta=use_tta) for image in images]

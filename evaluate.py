@@ -12,7 +12,11 @@ from pathlib import Path
 
 import numpy as np
 
-from src.utils.metrics import calculate_clinical_instance_metrics, calculate_metrics
+from src.utils.metrics import (
+    calculate_clinical_instance_metrics,
+    calculate_metrics,
+    pooled_tissue_pq,
+)
 
 
 def sha256(path: Path) -> str:
@@ -67,6 +71,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--min-size", type=int)
     parser.add_argument("--gaussian-sigma", type=float)
     parser.add_argument("--peak-window-size", type=int)
+    parser.add_argument("--batch-size", type=int, default=8)
     return parser.parse_args()
 
 
@@ -74,17 +79,21 @@ def main() -> None:
     args = parse_args()
     if args.limit is not None and args.limit < 1:
         raise ValueError("--limit must be a positive integer")
+    if args.batch_size < 1:
+        raise ValueError("--batch-size must be a positive integer")
 
     import torch
     from tqdm import tqdm
 
     from src.config import Config, select_device
-    from src.inference import AttnDistInference, PostprocessConfig
+    from src.inference import AttnDistInference, PostprocessConfig, postprocess_instances
     from src.training.data import official_fold_split
     config = Config()
     images = np.load(config.data_dir / "images.npy", mmap_mode="r")
     instances = np.load(config.data_dir / "instances.npy", mmap_mode="r")
     folds = np.load(config.data_dir / "folds.npy", mmap_mode="r")
+    tissues_path = config.data_dir / "tissues.npy"
+    tissues = np.load(tissues_path, mmap_mode="r") if tissues_path.is_file() else None
     _, _, test_ids = official_fold_split(
         folds, config.train_fold, config.validation_fold, config.test_fold
     )
@@ -107,21 +116,35 @@ def main() -> None:
         else args.peak_window_size,
     )
     rows: list[dict[str, float | int | None]] = []
-    for index in tqdm(test_ids, desc="test evaluation"):
-        result = engine.predict_full(
-            images[index],
+    truth_maps: list[np.ndarray] = []
+    pred_maps: list[np.ndarray] = []
+    tissue_labels: list[int] = []
+    for offset in tqdm(range(0, len(test_ids), args.batch_size), desc="test evaluation"):
+        chunk_ids = test_ids[offset : offset + args.batch_size]
+        maps_batch = engine.predict_maps_batch(
+            [images[int(index)] for index in chunk_ids],
             use_tta=args.tta,
-            mask_threshold=postprocessing.mask_threshold,
-            peak_threshold=postprocessing.peak_threshold,
-            min_size=postprocessing.min_size,
-            gaussian_sigma=postprocessing.gaussian_sigma,
-            peak_window_size=postprocessing.peak_window_size,
+            batch_size=args.batch_size,
         )
-        truth = instances[index]
-        binary = (truth > 0).astype(np.uint8)
-        semantic = calculate_metrics(binary, result["mask"] >= postprocessing.mask_threshold)
-        instance_metrics, _ = calculate_clinical_instance_metrics(truth, result["instances"])
-        rows.append({"index": int(index), **semantic, **asdict(instance_metrics)})
+        for index, maps in zip(chunk_ids, maps_batch, strict=True):
+            pred_instances = postprocess_instances(
+                maps["mask"],
+                maps["dist_map"],
+                postprocessing.mask_threshold,
+                postprocessing.peak_threshold,
+                postprocessing.min_size,
+                postprocessing.gaussian_sigma,
+                postprocessing.peak_window_size,
+            )
+            truth = instances[int(index)]
+            binary = (truth > 0).astype(np.uint8)
+            semantic = calculate_metrics(binary, maps["mask"] >= postprocessing.mask_threshold)
+            instance_metrics, _ = calculate_clinical_instance_metrics(truth, pred_instances)
+            rows.append({"index": int(index), **semantic, **asdict(instance_metrics)})
+            if tissues is not None:
+                truth_maps.append(truth)
+                pred_maps.append(pred_instances)
+                tissue_labels.append(int(tissues[int(index)]))
 
     args.output.mkdir(parents=True, exist_ok=True)
     with (args.output / "per_image.csv").open("w", newline="", encoding="utf-8") as stream:
@@ -154,6 +177,8 @@ def main() -> None:
         },
         "metrics": summarize_metric_rows(rows, config.seed),
     }
+    if tissues is not None and truth_maps:
+        summary["pooled_tissue_metrics"] = pooled_tissue_pq(truth_maps, pred_maps, tissue_labels)
     (args.output / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(json.dumps(summary, indent=2))
 

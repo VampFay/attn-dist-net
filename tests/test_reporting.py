@@ -1,7 +1,15 @@
+import json
+
 import numpy as np
 
 from src.provenance import AnalysisProvenance
-from src.reporting import analysis_pdf, build_artifacts, measurements_csv
+from src.reporting import (
+    analysis_pdf,
+    build_artifacts,
+    measurements_csv,
+    measurements_geojson,
+    spatial_morphology,
+)
 
 
 def test_analysis_exports_are_nonempty() -> None:
@@ -51,3 +59,46 @@ def test_empty_instances_csv_matches_nonempty_header() -> None:
     assert measurements_csv([]).decode("utf-8").splitlines() == [expected_header]
     assert nonempty_lines[0] == expected_header
     assert len(nonempty_lines) == 2
+
+
+def test_spatial_morphology_and_qupath_geojson_export() -> None:
+    image = np.full((32, 32, 3), 180, dtype=np.uint8)
+    instances = np.zeros((32, 32), dtype=np.int32)
+    instances[4:10, 4:10] = 1
+    instances[18:24, 18:24] = 2
+
+    artifacts = build_artifacts(image, instances)
+    spatial = spatial_morphology(image, instances)
+    assert set(spatial) == {1, 2}
+    assert spatial[1]["nnd_px"] > 10.0
+    assert spatial[1]["neighbors_within_50px"] == 1.0
+
+    provenance = AnalysisProvenance.create(
+        analysis_id="GEOJSON-TEST",
+        release_id="development",
+        operating_mode="research",
+        input_sha256="a" * 64,
+        input_format="PNG",
+        input_width=32,
+        input_height=32,
+        checkpoint_name="test.pt",
+        checkpoint_sha256="b" * 64,
+        runtime_device="CPU",
+        settings={"use_tta": False, "mask_threshold": 0.5},
+    )
+    payload = json.loads(
+        measurements_geojson(
+            instances,
+            artifacts.measurements,
+            provenance,
+            qc={"flags": []},
+            spatial=spatial,
+        ).decode("utf-8")
+    )
+    assert payload["type"] == "FeatureCollection"
+    assert payload["metadata"]["schema"] == "attn-dist-qupath-geojson-v1"
+    assert len(payload["features"]) == 2
+    first = payload["features"][0]
+    assert first["geometry"]["type"] == "Polygon"
+    assert first["properties"]["objectType"] == "detection"
+    assert "nnd_px" in first["properties"]["measurements"]

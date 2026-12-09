@@ -9,6 +9,8 @@ from src.utils.metrics import (
     calculate_clinical_instance_metrics,
     calculate_instance_metrics,
     calculate_metrics,
+    multiclass_pq,
+    pooled_tissue_pq,
 )
 
 
@@ -208,3 +210,41 @@ def test_instance_matching_thresholds_before_hungarian_assignment() -> None:
         instance_result.segmentation_quality,
         instance_result.recognition_quality,
     ) == pytest.approx(expected)
+
+
+def test_pooled_tissue_and_multiclass_pq_follow_pannuke_aggregation() -> None:
+    gt_a = np.zeros((6, 6), dtype=np.int32)
+    gt_a[1:3, 1:3] = 1
+    gt_type_a = np.where(gt_a > 0, 1, 0).astype(np.uint8)
+
+    gt_b = np.zeros((6, 6), dtype=np.int32)
+    gt_b[1:4, 1:4] = 1
+    gt_type_b = np.where(gt_b > 0, 2, 0).astype(np.uint8)
+    pred_b = np.zeros_like(gt_b)
+    pred_b[1:4, 1:4] = 1
+    pred_b[4:6, 4:6] = 2
+    pred_type_b = np.zeros_like(gt_type_b)
+    pred_type_b[1:4, 1:4] = 2
+    pred_type_b[4:6, 4:6] = 2
+
+    empty = np.zeros((6, 6), dtype=np.int32)
+    pooled = pooled_tissue_pq(
+        [gt_a, empty, gt_b],
+        [gt_a, empty, pred_b],
+        ["Breast", "Colon", "Lung"],
+    )
+    # Colon is empty-empty and excluded; Breast PQ=1.0, Lung TP=1 FP=1 FN=0 -> RQ=2/3, PQ=2/3
+    assert set(pooled["per_tissue"]) == {"Breast", "Lung"}
+    assert pooled["bPQ"] == pytest.approx((1.0 + (2.0 / 3.0)) / 2.0)
+
+    multi = multiclass_pq(
+        [gt_a, gt_b],
+        [gt_type_a, gt_type_b],
+        [gt_a, pred_b],
+        [gt_type_a, pred_type_b],
+        ["Breast", "Lung"],
+        class_ids=(1, 2, 3, 4, 5),
+    )
+    assert multi["mPQ"] == pytest.approx((1.0 + (2.0 / 3.0)) / 2.0)
+    assert multi["per_class"][1] == pytest.approx(1.0)
+    assert multi["per_class"][2] == pytest.approx(2.0 / 3.0)

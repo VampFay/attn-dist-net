@@ -70,6 +70,15 @@ export interface AnalysisResult {
     mean_area_px: number;
     mean_tta_disagreement: number | null;
   };
+  qc?: {
+    laplacian_variance: number;
+    blank_glass_fraction: number;
+    tissue_fold_fraction: number;
+    blur_warning: boolean;
+    low_tissue_warning: boolean;
+    tissue_fold_warning: boolean;
+    flags: string[];
+  };
   images: {
     overlay: string;
     foreground_score: string;
@@ -80,6 +89,7 @@ export interface AnalysisResult {
   measurements: NucleusMeasurement[];
   downloads: {
     csv: string;
+    geojson?: string;
     pdf: string;
     provenance_json: string;
   };

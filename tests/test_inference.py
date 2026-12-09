@@ -164,6 +164,32 @@ def test_tiled_blending_preserves_constant_maps_across_seams(monkeypatch) -> Non
     np.testing.assert_allclose(result["tta_disagreement"], 0.10, atol=1e-6)
 
 
+def test_batched_tiled_and_batch_inference_match_single_patch() -> None:
+    generator = np.random.default_rng(7)
+    image = generator.integers(0, 256, size=(70, 83, 3), dtype=np.uint8)
+    batched_engine = AttnDistInference(
+        EquivariantTestModel(), "cpu", tile_size=32, overlap=8, tile_batch_size=4
+    )
+    serial_engine = AttnDistInference(
+        EquivariantTestModel(), "cpu", tile_size=32, overlap=8, tile_batch_size=1
+    )
+
+    batched_tiled = batched_engine.predict_maps(image, use_tta=True)
+    serial_tiled = serial_engine.predict_maps(image, use_tta=True)
+    for key in ("mask", "dist_map", "tta_disagreement"):
+        np.testing.assert_allclose(batched_tiled[key], serial_tiled[key], atol=1e-6)
+
+    patches = [
+        generator.integers(0, 256, size=(24, 24, 3), dtype=np.uint8) for _ in range(3)
+    ]
+    batch_results = batched_engine.predict_maps_batch(patches, use_tta=True, batch_size=2)
+    assert len(batch_results) == 3
+    for patch, batch_out in zip(patches, batch_results, strict=True):
+        single_out = serial_engine.predict_maps(patch, use_tta=True)
+        for key in ("mask", "dist_map", "tta_disagreement"):
+            np.testing.assert_allclose(batch_out[key], single_out[key], atol=1e-6)
+
+
 def test_predict_full_applies_explicit_postprocessing_overrides(monkeypatch) -> None:
     engine = AttnDistInference(
         ZeroDistanceModel(),

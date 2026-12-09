@@ -190,17 +190,45 @@ def clustered_uncertainty_intervals(
         if not site or not patient:
             raise ValueError("Uncertainty rows require site_id and patient_id")
         site_patients[site][patient].append(row)
+
+    site_arrays: list[tuple[list[str], dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]]]] = []
+    for patients in site_patients.values():
+        identifiers = sorted(patients)
+        arrays = {
+            identifier: (
+                np.asarray(
+                    [float(item["calibrated_confidence"]) for item in patient_rows],
+                    dtype=np.float64,
+                ),
+                np.asarray([int(item["correct"]) for item in patient_rows], dtype=np.int64),
+                np.asarray([int(item["severe_failure"]) for item in patient_rows], dtype=np.int64),
+            )
+            for identifier, patient_rows in patients.items()
+        }
+        site_arrays.append((identifiers, arrays))
+
     replicates: dict[str, list[float]] = {name: [] for name in estimates}
     generator = np.random.default_rng(seed)
     for _ in range(samples):
-        sampled: list[Mapping[str, Any]] = []
-        for patients in site_patients.values():
-            identifiers = sorted(patients)
+        conf_parts: list[np.ndarray] = []
+        corr_parts: list[np.ndarray] = []
+        sev_parts: list[np.ndarray] = []
+        for identifiers, arrays in site_arrays:
             for identifier in generator.choice(
                 identifiers, size=len(identifiers), replace=True
             ):
-                sampled.extend(patients[str(identifier)])
-        for name, value in calculate(sampled).items():
+                conf, corr, sev = arrays[str(identifier)]
+                conf_parts.append(conf)
+                corr_parts.append(corr)
+                sev_parts.append(sev)
+        metrics = uncertainty_metrics(
+            np.concatenate(conf_parts),
+            np.concatenate(corr_parts),
+            np.concatenate(sev_parts),
+            action_threshold,
+            bins,
+        )
+        for name, value in metrics.items():
             if value is not None and np.isfinite(value):
                 replicates[name].append(float(value))
     return {

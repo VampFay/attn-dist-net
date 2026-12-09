@@ -7,9 +7,15 @@ import pytest
 import torch
 from torch import nn
 
-from src.inference import AttnDistInference, PostprocessConfig, postprocess_instances
+from src.inference import (
+    AttnDistInference,
+    PostprocessConfig,
+    assign_instance_types,
+    postprocess_hover_instances,
+    postprocess_instances,
+)
 from src.inference import predictor as predictor_module
-from src.models.attn_dist_unet import ModelOutput
+from src.models.attn_dist_unet import ModelOutput, SOTAAttnHoVerUNet
 
 
 class EquivariantTestModel(nn.Module):
@@ -281,6 +287,49 @@ def test_postprocess_configuration_rejects_invalid_values() -> None:
         PostprocessConfig(peak_window_size=4)
     with pytest.raises(ValueError, match="interval"):
         PostprocessConfig(mask_threshold=1.0)
+
+
+def test_hover_postprocessing_separates_touching_nuclei_and_assigns_types() -> None:
+    mask = np.zeros((32, 48), dtype=np.float32)
+    hv = np.zeros((2, 32, 48), dtype=np.float32)
+    mask[8:24, 6:22] = 0.95
+    mask[8:24, 22:38] = 0.95
+    hv[0, 8:24, 6:22] = np.linspace(-1.0, 1.0, 16)[None, :]
+    hv[1, 8:24, 6:22] = np.linspace(-1.0, 1.0, 16)[:, None]
+    hv[0, 8:24, 22:38] = np.linspace(-1.0, 1.0, 16)[None, :]
+    hv[1, 8:24, 22:38] = np.linspace(-1.0, 1.0, 16)[:, None]
+
+    instances = postprocess_hover_instances(
+        mask,
+        hv,
+        mask_threshold=0.5,
+        peak_threshold=0.2,
+        min_size=10,
+        gaussian_sigma=0.5,
+        peak_window_size=5,
+    )
+    assert len(set(np.unique(instances)) - {0}) == 2
+
+    type_probs = np.zeros((4, 32, 48), dtype=np.float32)
+    type_probs[1, 8:24, 6:22] = 0.9
+    type_probs[3, 8:24, 22:38] = 0.9
+    assigned = assign_instance_types(instances, type_probs)
+    assert set(np.unique(assigned)) == {0, 1, 3}
+
+
+def test_hover_inference_supports_tta_and_tiled_outputs() -> None:
+    model = SOTAAttnHoVerUNet(encoder_name="resnet18", num_classes=5, encoder_weights=None)
+    engine = AttnDistInference(model, "cpu", tile_size=32, overlap=8, tile_batch_size=2)
+    assert engine.is_hover_model is True
+    patch = np.full((32, 32, 3), 128, dtype=np.uint8)
+    result = engine.predict_full(patch, use_tta=True)
+    assert result["hv_map"].shape == (2, 32, 32)
+    assert result["type_probs"].shape == (6, 32, 32)
+    assert result["type_map"].shape == (32, 32)
+
+    tiled = engine.predict_maps(np.full((48, 48, 3), 128, dtype=np.uint8), use_tta=False)
+    assert tiled["hv_map"].shape == (2, 48, 48)
+    assert tiled["type_probs"].shape == (6, 48, 48)
 
 
 def test_postprocessing_rejects_invalid_maps() -> None:

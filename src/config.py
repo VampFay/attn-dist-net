@@ -48,6 +48,16 @@ class Config:
     auxiliary_loss_weight: float = 0.2
     distance_activation: Literal["identity", "sigmoid"] = "sigmoid"
     distance_background_weight: float = 0.1
+    warmup_epochs: int = 0
+    decoder_lr_multiplier: float = 1.0
+    ema_decay: float = 0.0
+    selection_metric: Literal["iou", "pq"] = "iou"
+    weighted_sampling: bool = False
+    pathology_aug: bool = False
+    num_classes: int = 5
+    hv_loss_weight: float = 1.0
+    msge_loss_weight: float = 1.0
+    type_loss_weight: float = 1.0
     data_dir: Path = field(
         default_factory=lambda: Path(os.getenv("ATTNDIST_DATA_DIR", "data/pannuke"))
     )
@@ -68,8 +78,21 @@ class Config:
             self.distance_loss_weight,
             self.auxiliary_loss_weight,
             self.distance_background_weight,
+            self.hv_loss_weight,
+            self.msge_loss_weight,
+            self.type_loss_weight,
         ) < 0:
             raise ValueError("Loss weights must be non-negative")
+        if self.warmup_epochs < 0:
+            raise ValueError("Warmup epochs must be non-negative")
+        if self.decoder_lr_multiplier <= 0:
+            raise ValueError("Decoder LR multiplier must be positive")
+        if not 0.0 <= self.ema_decay < 1.0:
+            raise ValueError("EMA decay must be in the interval [0, 1)")
+        if self.selection_metric not in {"iou", "pq"}:
+            raise ValueError("Selection metric must be 'iou' or 'pq'")
+        if self.num_classes < 1:
+            raise ValueError("num_classes must be positive")
 
     @property
     def checkpoint_dir(self) -> Path:

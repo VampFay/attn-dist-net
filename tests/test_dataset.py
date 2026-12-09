@@ -1,10 +1,15 @@
 from pathlib import Path
 
 import numpy as np
+import torch
 
 from src.preprocessing.dataset import PanNukeDataset
-from src.preprocessing.instances import merge_instance_channels
-from src.preprocessing.transforms import training_transforms
+from src.preprocessing.instances import instance_hv_map, merge_instance_channels
+from src.preprocessing.transforms import (
+    hed_stain_jitter,
+    pathology_training_transforms,
+    training_transforms,
+)
 
 
 def create_dataset_files(directory: Path, samples: int = 3) -> tuple[Path, Path, Path]:
@@ -60,3 +65,37 @@ def test_merge_instance_channels_ignores_background_and_assigns_global_ids() -> 
     assert set(np.unique(merged)) == {0, 1, 2}
     assert merged[1, 1] != merged[4, 4]
     assert merged[0, 0] == 0
+
+
+def test_hv_targets_hed_jitter_and_pathology_dataset(tmp_path: Path) -> None:
+    paths = create_dataset_files(tmp_path, samples=2)
+    types = np.zeros((2, 32, 32), dtype=np.uint8)
+    types[:, 8:24, 8:24] = 3
+    type_path = tmp_path / "instance_types.npy"
+    np.save(type_path, types)
+
+    sample = np.full((16, 16, 3), 160, dtype=np.uint8)
+    jittered = hed_stain_jitter(sample, rng=np.random.default_rng(7))
+    assert jittered.shape == sample.shape
+    assert jittered.dtype == np.uint8
+
+    instances = np.zeros((16, 16), dtype=np.int32)
+    instances[4:12, 4:12] = 1
+    hv = instance_hv_map(instances)
+    assert hv.shape == (2, 16, 16)
+    assert float(hv.min()) >= -1.0 and float(hv.max()) <= 1.0
+    assert float(hv[0, 8, 4]) < 0.0 and float(hv[0, 8, 11]) > 0.0
+    assert np.all(hv[:, 0, 0] == 0.0)
+
+    dataset = PanNukeDataset(
+        *paths,
+        transforms=pathology_training_transforms(),
+        stain_aug=True,
+        type_path=type_path,
+        include_hv=True,
+        pathology_aug=True,
+    )
+    item = dataset[0]
+    assert item["hv"].shape == (2, 32, 32)
+    assert item["type_map"].shape == (32, 32)
+    assert item["type_map"].dtype == torch.long

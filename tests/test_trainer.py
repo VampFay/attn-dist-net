@@ -6,6 +6,10 @@ import numpy as np
 import pytest
 import torch
 
+from src.config import Config
+from src.inference import AttnDistInference
+from src.models.factory import build_model
+from src.training.data import build_dataloaders
 from src.training.trainer import Trainer
 
 
@@ -84,3 +88,70 @@ def test_resume_rejects_legacy_unsafe_checkpoint(monkeypatch) -> None:
 
     with pytest.raises(ValueError, match="Unsupported checkpoint format: 2"):
         trainer.resume(Path("legacy.pt"))
+
+
+def test_real_hover_trainer_fit_ema_pq_and_resume(tmp_path: Path) -> None:
+    data_dir = tmp_path / "pannuke"
+    data_dir.mkdir()
+    samples = 6
+    images = np.full((samples, 64, 64, 3), 180, dtype=np.uint8)
+    instances = np.zeros((samples, 64, 64), dtype=np.uint16)
+    instances[:, 16:40, 16:40] = 1
+    types = np.zeros((samples, 64, 64), dtype=np.uint8)
+    types[:, 16:40, 16:40] = 2
+    distances = np.zeros((samples, 64, 64), dtype=np.float16)
+    distances[:, 16:40, 16:40] = 0.7
+    folds = np.array([1, 1, 2, 2, 3, 3], dtype=np.uint8)
+    tissues = np.array([0, 1, 0, 1, 0, 1], dtype=np.uint8)
+    np.save(data_dir / "images.npy", images)
+    np.save(data_dir / "instances.npy", instances)
+    np.save(data_dir / "instance_types.npy", types)
+    np.save(data_dir / "distances.npy", distances)
+    np.save(data_dir / "folds.npy", folds)
+    np.save(data_dir / "tissues.npy", tissues)
+
+    out_dir = tmp_path / "outputs"
+    config = Config(
+        encoder="resnet18",
+        model_name="hover-attn-dist",
+        encoder_weights=None,
+        batch_size=2,
+        epochs=2,
+        learning_rate=1e-3,
+        warmup_epochs=1,
+        decoder_lr_multiplier=3.0,
+        ema_decay=0.9,
+        selection_metric="pq",
+        weighted_sampling=True,
+        pathology_aug=True,
+        data_dir=data_dir,
+        output_dir=out_dir,
+        device=torch.device("cpu"),
+    )
+    config.setup_dirs()
+    loaders = build_dataloaders(config)
+    model = build_model(config.model_name, config.encoder, None, num_classes=config.num_classes)
+    trainer = Trainer(config, model, loaders)
+    assert len(trainer.optimizer.param_groups) == 2
+    assert trainer.optimizer.param_groups[1]["lr"] == pytest.approx(
+        trainer.optimizer.param_groups[0]["lr"] * 3.0
+    )
+
+    trainer.fit()
+    assert (config.checkpoint_dir / "last_model.pt").is_file()
+    assert (config.checkpoint_dir / "best_pq.pt").is_file()
+    assert (config.log_dir / "metrics.csv").is_file()
+
+    resumed = Trainer(
+        config,
+        build_model(config.model_name, config.encoder, None, num_classes=config.num_classes),
+        loaders,
+    )
+    resumed.resume(config.checkpoint_dir / "last_model.pt")
+    assert resumed.start_epoch == 2
+
+    engine = AttnDistInference.from_checkpoint(config.checkpoint_dir / "best_pq.pt", "cpu")
+    assert engine.is_hover_model is True
+    out = engine.predict_full(images[4])
+    assert out["hv_map"].shape == (2, 64, 64)
+    assert out["type_map"].shape == (64, 64)

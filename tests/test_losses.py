@@ -2,7 +2,7 @@ import pytest
 import torch
 
 from src.models.attn_dist_unet import ModelOutput
-from src.utils.losses import AttnDistComboLoss, ForegroundDistanceLoss
+from src.utils.losses import AttnDistComboLoss, ForegroundDistanceLoss, HoVerLoss
 
 
 def test_sigmoid_distance_activation_is_bounded() -> None:
@@ -63,3 +63,31 @@ def test_combo_loss_reports_every_component() -> None:
         losses.distance_foreground.item() + 0.1 * losses.distance_background.item()
     )
     assert torch.isfinite(logits.grad).all()
+
+
+def test_hover_loss_computes_finite_gradients_with_msge_and_types() -> None:
+    mask_logits = torch.zeros((2, 1, 16, 16), requires_grad=True)
+    hv_map = torch.zeros((2, 2, 16, 16), requires_grad=True)
+    type_logits = torch.zeros((2, 6, 16, 16), requires_grad=True)
+    output = ModelOutput(
+        mask_logits=mask_logits,
+        distance=mask_logits,
+        hv_map=hv_map,
+        type_logits=type_logits,
+    )
+    mask_target = torch.zeros((2, 1, 16, 16))
+    mask_target[:, :, 4:12, 4:12] = 1.0
+    hv_target = torch.zeros((2, 2, 16, 16))
+    hv_target[:, 0, 4:12, 4:8] = -0.5
+    hv_target[:, 0, 4:12, 8:12] = 0.5
+    type_target = torch.zeros((2, 16, 16), dtype=torch.long)
+    type_target[:, 4:12, 4:12] = 2
+
+    loss = HoVerLoss()(output, mask_target, hv_target, type_target)
+    loss.total.backward()
+
+    assert torch.isfinite(loss.total)
+    assert loss.total.item() > 0
+    assert mask_logits.grad is not None and torch.isfinite(mask_logits.grad).all()
+    assert hv_map.grad is not None and torch.isfinite(hv_map.grad).all()
+    assert type_logits.grad is not None and torch.isfinite(type_logits.grad).all()

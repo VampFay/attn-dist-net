@@ -4,7 +4,7 @@ import segmentation_models_pytorch as smp
 import torch
 from torch import nn
 
-from src.models.attn_dist_unet import AttnDistUNet, ModelOutput
+from src.models.attn_dist_unet import AttnDistUNet, ModelOutput, SOTAAttnHoVerUNet
 
 
 class SMPBaseline(nn.Module):
@@ -29,7 +29,18 @@ class SMPBaseline(nn.Module):
         return ModelOutput(prediction[:, :1], prediction[:, 1:2])
 
 
-def build_model(model_name: str, encoder_name: str, encoder_weights: str | None) -> nn.Module:
+def build_model(
+    model_name: str,
+    encoder_name: str,
+    encoder_weights: str | None,
+    num_classes: int = 5,
+) -> nn.Module:
     if model_name == "attn-dist":
         return AttnDistUNet(encoder_name=encoder_name, encoder_weights=encoder_weights)
+    if model_name == "hover-attn-dist":
+        return SOTAAttnHoVerUNet(
+            encoder_name=encoder_name,
+            num_classes=num_classes,
+            encoder_weights=encoder_weights,
+        )
     return SMPBaseline(model_name, encoder_name, encoder_weights)

@@ -55,10 +55,10 @@ class ForegroundDistanceLoss(nn.Module):
         target: torch.Tensor,
         foreground_target: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        bounded = self.activate(prediction)
+        bounded = self.activate(prediction).float()
         foreground = foreground_target >= 0.5
         background = ~foreground
-        pixel_loss = F.smooth_l1_loss(bounded, target, reduction="none")
+        pixel_loss = F.smooth_l1_loss(bounded, target.float(), reduction="none")
         foreground_loss = (pixel_loss * foreground).sum() / foreground.sum().clamp_min(1)
         background_loss = (bounded.square() * background).sum() / background.sum().clamp_min(1)
         total = foreground_loss + self.background_weight * background_loss
@@ -96,7 +96,9 @@ class AttnDistComboLoss(nn.Module):
         auxiliary_loss = output.mask_logits.new_zeros(())
         if output.deep_supervision:
             for prediction in output.deep_supervision:
-                target = F.interpolate(mask_target, size=prediction.shape[-2:], mode="nearest")
+                target = F.interpolate(
+                    mask_target.float(), size=prediction.shape[-2:], mode="area"
+                )
                 auxiliary_loss = (
                     auxiliary_loss + self.dice(prediction, target) + self.bce(prediction, target)
                 )
@@ -113,4 +115,131 @@ class AttnDistComboLoss(nn.Module):
             distance_foreground,
             distance_background,
             auxiliary_loss,
+        )
+
+
+class MSGELoss(nn.Module):
+    """Mean Squared Gradient Error for sharp HoVer horizontal/vertical boundaries."""
+
+    sobel_x: torch.Tensor
+    sobel_y: torch.Tensor
+
+    def __init__(self) -> None:
+        super().__init__()
+        kx = torch.tensor(
+            [[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]], dtype=torch.float32
+        ).view(1, 1, 3, 3) / 8.0
+        ky = kx.transpose(2, 3).contiguous()
+        self.register_buffer("sobel_x", kx)
+        self.register_buffer("sobel_y", ky)
+
+    def _gradients(self, hv: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        grad_x = F.conv2d(hv[:, 0:1].float(), self.sobel_x.to(hv.device), padding=1)
+        grad_y = F.conv2d(hv[:, 1:2].float(), self.sobel_y.to(hv.device), padding=1)
+        return grad_x, grad_y
+
+    def forward(
+        self,
+        prediction: torch.Tensor,
+        target: torch.Tensor,
+        foreground_target: torch.Tensor,
+    ) -> torch.Tensor:
+        pred_gx, pred_gy = self._gradients(prediction)
+        true_gx, true_gy = self._gradients(target)
+        focus = (foreground_target >= 0.5).float()
+        denom = focus.sum().clamp_min(1.0)
+        err_x = ((pred_gx - true_gx).square() * focus).sum() / denom
+        err_y = ((pred_gy - true_gy).square() * focus).sum() / denom
+        return err_x + err_y
+
+
+class HoVerLoss(nn.Module):
+    """Multi-branch loss for NP foreground, HV directional maps + MSGE, and TC typing."""
+
+    def __init__(
+        self,
+        mask_weight: float = 1.0,
+        hv_weight: float = 1.0,
+        msge_weight: float = 1.0,
+        type_weight: float = 1.0,
+        auxiliary_weight: float = 0.2,
+        background_weight: float = 0.1,
+    ) -> None:
+        super().__init__()
+        self.dice = DiceLoss()
+        self.bce = nn.BCEWithLogitsLoss()
+        self.msge = MSGELoss()
+        self.ce = nn.CrossEntropyLoss()
+        self.mask_weight = mask_weight
+        self.hv_weight = hv_weight
+        self.msge_weight = msge_weight
+        self.type_weight = type_weight
+        self.auxiliary_weight = auxiliary_weight
+        self.background_weight = background_weight
+
+    @staticmethod
+    def _multiclass_dice(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        probs = torch.softmax(logits.float(), dim=1)
+        one_hot = F.one_hot(targets.long(), num_classes=logits.shape[1]).permute(0, 3, 1, 2).float()
+        intersection = (probs * one_hot).sum(dim=(0, 2, 3))
+        union = probs.sum(dim=(0, 2, 3)) + one_hot.sum(dim=(0, 2, 3))
+        present = one_hot.sum(dim=(0, 2, 3)) > 0
+        if not present.any():
+            return logits.new_zeros(())
+        dice_per_class = (2.0 * intersection + 1e-6) / (union + 1e-6)
+        return 1.0 - dice_per_class[present].mean()
+
+    def forward(
+        self,
+        output: ModelOutput,
+        mask_target: torch.Tensor,
+        hv_target: torch.Tensor,
+        type_target: torch.Tensor | None = None,
+    ) -> LossOutput:
+        mask_loss = self.dice(output.mask_logits, mask_target) + self.bce(
+            output.mask_logits, mask_target
+        )
+        hv_pred = output.hv_map if output.hv_map is not None else output.distance
+        hv_f = hv_pred.float()
+        hv_t = hv_target.float()
+        foreground = mask_target >= 0.5
+        background = ~foreground
+        pixel_mse = F.mse_loss(hv_f, hv_t, reduction="none")
+        hv_fg = (pixel_mse * foreground).sum() / (foreground.sum().clamp_min(1) * hv_f.shape[1])
+        hv_bg = (hv_f.square() * background).sum() / (background.sum().clamp_min(1) * hv_f.shape[1])
+        msge_loss = self.msge(hv_f, hv_t, mask_target)
+        hv_total = self.hv_weight * (hv_fg + self.background_weight * hv_bg) + (
+            self.msge_weight * msge_loss
+        )
+
+        type_loss = output.mask_logits.new_zeros(())
+        if output.type_logits is not None and type_target is not None:
+            type_loss = self.ce(output.type_logits.float(), type_target.long()) + (
+                self._multiclass_dice(output.type_logits, type_target)
+            )
+
+        auxiliary_loss = output.mask_logits.new_zeros(())
+        if output.deep_supervision:
+            for prediction in output.deep_supervision:
+                target = F.interpolate(
+                    mask_target.float(), size=prediction.shape[-2:], mode="area"
+                )
+                auxiliary_loss = (
+                    auxiliary_loss + self.dice(prediction, target) + self.bce(prediction, target)
+                )
+            auxiliary_loss = auxiliary_loss / len(output.deep_supervision)
+
+        total = (
+            self.mask_weight * mask_loss
+            + hv_total
+            + self.type_weight * type_loss
+            + self.auxiliary_weight * auxiliary_loss
+        )
+        return LossOutput(
+            total=total,
+            mask=mask_loss,
+            distance=hv_total,
+            distance_foreground=hv_fg,
+            distance_background=hv_bg,
+            deep_supervision=auxiliary_loss,
         )

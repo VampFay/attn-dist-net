@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
-from scipy.ndimage import gaussian_filter, label, maximum_filter, maximum_position
+from scipy.ndimage import gaussian_filter, label, maximum_filter, maximum_position, sobel
 from scipy.ndimage import maximum as ndimage_maximum
 from skimage.segmentation import watershed
 
@@ -143,3 +143,93 @@ def postprocess_instances(
         mask=foreground[y0:y1, x0:x1],
     )
     return instances
+
+
+def postprocess_hover_instances(
+    mask_probability: np.ndarray,
+    hv_map: np.ndarray,
+    mask_threshold: float = 0.5,
+    peak_threshold: float = 0.35,
+    min_size: int = 10,
+    gaussian_sigma: float = 1.0,
+    peak_window_size: int = 7,
+) -> np.ndarray:
+    """Separate touching nuclei using directional HoVer gradient energy + watershed."""
+    settings = PostprocessConfig(
+        mask_threshold,
+        peak_threshold,
+        min_size,
+        gaussian_sigma,
+        peak_window_size,
+    )
+    mask = np.asarray(mask_probability)
+    hv = np.asarray(hv_map, dtype=np.float32)
+    if mask.ndim != 2 or hv.shape != (2, mask.shape[0], mask.shape[1]):
+        raise ValueError("Expected 2D mask_probability and [2, H, W] hv_map")
+    if not np.isfinite(mask).all() or not np.isfinite(hv).all():
+        raise ValueError("Postprocessing inputs must contain only finite values")
+
+    foreground, components, component_ids = _filter_components(
+        mask >= settings.mask_threshold, settings.min_size
+    )
+    if not foreground.any():
+        return np.zeros(foreground.shape, dtype=np.int32)
+
+    boundary_h = np.maximum(-sobel(hv[0], axis=1), 0.0)
+    boundary_v = np.maximum(-sobel(hv[1], axis=0), 0.0)
+    boundary = np.maximum(boundary_h, boundary_v)
+    max_boundary = float(boundary[foreground].max())
+    if max_boundary > 0:
+        boundary = boundary / max_boundary
+
+    radial_interior = np.clip(1.0 - np.hypot(hv[0], hv[1]) / np.sqrt(2.0), 0.0, 1.0)
+    interior = np.where(foreground, radial_interior * (1.0 - 0.5 * boundary), 0.0).astype(
+        np.float32
+    )
+    if settings.gaussian_sigma > 0:
+        interior = gaussian_filter(interior, sigma=settings.gaussian_sigma)
+
+    markers = _markers_for_every_component(
+        foreground,
+        interior,
+        settings.peak_threshold,
+        settings.peak_window_size,
+        components=components,
+        component_ids=component_ids,
+    )
+    rows, cols = np.nonzero(foreground)
+    y0, y1 = int(rows.min()), int(rows.max()) + 1
+    x0, x1 = int(cols.min()), int(cols.max()) + 1
+    instances = np.zeros(foreground.shape, dtype=np.int32)
+    instances[y0:y1, x0:x1] = watershed(
+        -interior[y0:y1, x0:x1],
+        markers[y0:y1, x0:x1],
+        mask=foreground[y0:y1, x0:x1],
+    )
+    return instances
+
+
+def assign_instance_types(
+    instances: np.ndarray, type_probabilities: np.ndarray
+) -> np.ndarray:
+    """Assign each segmented nucleus its majority-pooled foreground class (1..K)."""
+    inst = np.asarray(instances)
+    probs = np.asarray(type_probabilities, dtype=np.float32)
+    if inst.ndim != 2 or probs.ndim != 3 or probs.shape[1:] != inst.shape or probs.shape[0] < 2:
+        raise ValueError("Expected [H, W] instances and [C>=2, H, W] type_probabilities")
+    type_map = np.zeros(inst.shape, dtype=np.uint8)
+    fg = inst > 0
+    if not np.any(fg):
+        return type_map
+    fg_ids = inst[fg].ravel()
+    num_classes = probs.shape[0] - 1
+    max_id = int(fg_ids.max())
+    class_scores = np.zeros((max_id + 1, num_classes), dtype=np.float64)
+    for class_idx in range(num_classes):
+        class_scores[:, class_idx] = np.bincount(
+            fg_ids, weights=probs[class_idx + 1][fg].ravel(), minlength=max_id + 1
+        )
+    best_class = (np.argmax(class_scores, axis=1) + 1).astype(np.uint8)
+    best_class[0] = 0
+    type_map[fg] = best_class[fg_ids]
+    return type_map

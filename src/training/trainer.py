@@ -4,6 +4,7 @@ import csv
 import hashlib
 import logging
 import os
+import random
 import tempfile
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
@@ -14,15 +15,15 @@ import numpy as np
 import torch
 from torch import nn
 from torch.optim import AdamW
-from torch.optim.lr_scheduler import CosineAnnealingLR
+from torch.optim.lr_scheduler import CosineAnnealingLR, LinearLR, LRScheduler, SequentialLR
 from torch.utils.tensorboard import SummaryWriter
 from tqdm import tqdm
 
 from src.config import Config
-from src.inference import PostprocessConfig
+from src.inference import PostprocessConfig, postprocess_hover_instances, postprocess_instances
 from src.training.data import DataLoaders
-from src.utils.losses import AttnDistComboLoss, LossOutput
-from src.utils.metrics import calculate_metrics
+from src.utils.losses import AttnDistComboLoss, HoVerLoss, LossOutput
+from src.utils.metrics import calculate_instance_metrics, calculate_metrics
 
 LOGGER = logging.getLogger(__name__)
 
@@ -37,6 +38,7 @@ class EpochResult:
     deep_supervision_loss: float = 0.0
     dice: float = 0.0
     iou: float = 0.0
+    pq: float = 0.0
 
 
 class Trainer:
@@ -44,33 +46,128 @@ class Trainer:
         self.config = config
         self.model = model.to(config.device)
         self.loaders = loaders
-        self.criterion = AttnDistComboLoss(
-            mask_weight=config.mask_loss_weight,
-            distance_weight=config.distance_loss_weight,
-            auxiliary_weight=config.auxiliary_loss_weight,
-            distance_activation=config.distance_activation,
-            distance_background_weight=config.distance_background_weight,
+        self.is_hover = config.model_name == "hover-attn-dist"
+        self.criterion: AttnDistComboLoss | HoVerLoss = (
+            HoVerLoss(
+                mask_weight=config.mask_loss_weight,
+                hv_weight=config.hv_loss_weight,
+                msge_weight=config.msge_loss_weight,
+                type_weight=config.type_loss_weight,
+                auxiliary_weight=config.auxiliary_loss_weight,
+                background_weight=config.distance_background_weight,
+            )
+            if self.is_hover
+            else AttnDistComboLoss(
+                mask_weight=config.mask_loss_weight,
+                distance_weight=config.distance_loss_weight,
+                auxiliary_weight=config.auxiliary_loss_weight,
+                distance_activation=config.distance_activation,
+                distance_background_weight=config.distance_background_weight,
+            )
         )
         self.optimizer = AdamW(
-            model.parameters(), lr=config.learning_rate, weight_decay=config.weight_decay
+            self._parameter_groups(model, config), weight_decay=config.weight_decay
         )
-        self.scheduler = CosineAnnealingLR(self.optimizer, T_max=config.epochs)
+        self.scheduler = self._build_scheduler(self.optimizer, config)
         self.scaler = torch.amp.GradScaler("cuda", enabled=config.device.type == "cuda")
         self.writer = SummaryWriter(config.log_dir)
         self.start_epoch = 0
         self.best_iou = -1.0
+        self.best_pq = -1.0
         self.stale_epochs = 0
+        self.ema_state: dict[str, torch.Tensor] | None = (
+            {
+                name: param.detach().clone()
+                for name, param in self.model.named_parameters()
+                if param.requires_grad
+            }
+            if config.ema_decay > 0.0
+            else None
+        )
+
+    @staticmethod
+    def _parameter_groups(model: nn.Module, config: Config) -> list[dict[str, Any]]:
+        if config.decoder_lr_multiplier == 1.0 or not hasattr(model, "encoder"):
+            params = [param for param in model.parameters() if param.requires_grad]
+            return [{"params": params, "lr": config.learning_rate}]
+        encoder_module = cast(nn.Module, model.encoder)
+        encoder_ids = {id(param) for param in encoder_module.parameters()}
+        encoder_params = [
+            param
+            for param in encoder_module.parameters()
+            if param.requires_grad
+        ]
+        head_params = [
+            param
+            for param in model.parameters()
+            if param.requires_grad and id(param) not in encoder_ids
+        ]
+        groups: list[dict[str, Any]] = []
+        if encoder_params:
+            groups.append({"params": encoder_params, "lr": config.learning_rate})
+        if head_params:
+            groups.append(
+                {
+                    "params": head_params,
+                    "lr": config.learning_rate * config.decoder_lr_multiplier,
+                }
+            )
+        return groups
+
+    @staticmethod
+    def _build_scheduler(optimizer: AdamW, config: Config) -> LRScheduler:
+        if config.warmup_epochs > 0 and config.epochs > config.warmup_epochs:
+            warmup = LinearLR(
+                optimizer,
+                start_factor=0.1,
+                end_factor=1.0,
+                total_iters=config.warmup_epochs,
+            )
+            cosine = CosineAnnealingLR(
+                optimizer, T_max=max(1, config.epochs - config.warmup_epochs)
+            )
+            return SequentialLR(
+                optimizer, schedulers=[warmup, cosine], milestones=[config.warmup_epochs]
+            )
+        return CosineAnnealingLR(optimizer, T_max=config.epochs)
+
+    def _update_ema(self) -> None:
+        if self.ema_state is None:
+            return
+        decay = self.config.ema_decay
+        with torch.no_grad():
+            for name, param in self.model.named_parameters():
+                if name in self.ema_state:
+                    self.ema_state[name].mul_(decay).add_(param.detach(), alpha=1.0 - decay)
+
+    def _export_state_dict(self) -> dict[str, torch.Tensor]:
+        state = {key: value.detach().clone() for key, value in self.model.state_dict().items()}
+        ema = getattr(self, "ema_state", None)
+        if ema:
+            for name, tensor in ema.items():
+                if name in state:
+                    state[name] = tensor.detach().clone()
+        return state
 
     def _autocast(self) -> AbstractContextManager[None]:
         if self.config.device.type == "cuda":
             return torch.amp.autocast("cuda")
         return nullcontext()
 
-    def _batch_targets(self, batch: dict[str, torch.Tensor]) -> tuple[torch.Tensor, ...]:
+    def _batch_targets(self, batch: dict[str, torch.Tensor]) -> tuple[Any, ...]:
+        device = self.config.device
+        if getattr(self, "is_hover", False):
+            type_target = batch["type_map"].to(device) if "type_map" in batch else None
+            return (
+                batch["image"].to(device),
+                batch["mask"].to(device),
+                batch["hv"].to(device),
+                type_target,
+            )
         return (
-            batch["image"].to(self.config.device),
-            batch["mask"].to(self.config.device),
-            batch["dist"].to(self.config.device),
+            batch["image"].to(device),
+            batch["mask"].to(device),
+            batch["dist"].to(device),
         )
 
     @staticmethod
@@ -97,6 +194,7 @@ class Trainer:
             deep_supervision_loss=float(np.mean(totals["deep_supervision_loss"])),
             dice=metrics.get("dice", 0.0),
             iou=metrics.get("iou", 0.0),
+            pq=metrics.get("pq", 0.0),
         )
 
     @staticmethod
@@ -115,10 +213,16 @@ class Trainer:
         totals = self._loss_totals()
         progress = tqdm(self.loaders.train, desc=f"Epoch {epoch + 1}/{self.config.epochs} train")
         for batch in progress:
-            images, masks, distances = self._batch_targets(batch)
+            targets = self._batch_targets(batch)
+            images = targets[0]
             self.optimizer.zero_grad(set_to_none=True)
             with self._autocast():
-                loss_output = self.criterion(self.model(images), masks, distances)
+                if isinstance(self.criterion, HoVerLoss):
+                    loss_output = self.criterion(
+                        self.model(images), targets[1], targets[2], targets[3]
+                    )
+                else:
+                    loss_output = self.criterion(self.model(images), targets[1], targets[2])
                 loss = loss_output.total
             if not torch.isfinite(loss):
                 raise FloatingPointError(f"Non-finite training loss at epoch {epoch + 1}")
@@ -127,6 +231,7 @@ class Trainer:
             nn.utils.clip_grad_norm_(self.model.parameters(), self.config.gradient_clip)
             self.scaler.step(self.optimizer)
             self.scaler.update()
+            self._update_ema()
             self._accumulate_loss(totals, loss_output)
             progress.set_postfix(loss=f"{totals['loss'][-1]:.4f}")
         return self._epoch_result(totals)
@@ -136,19 +241,60 @@ class Trainer:
         self.model.eval()
         totals = self._loss_totals()
         metrics: list[dict[str, float]] = []
+        pq_scores: list[float] = []
+        compute_pq = getattr(self.config, "selection_metric", "iou") == "pq"
         for batch in tqdm(self.loaders.validation, desc="validation"):
-            images, masks, distances = self._batch_targets(batch)
+            targets = self._batch_targets(batch)
+            images, masks = targets[0], targets[1]
             output = self.model(images)
-            self._accumulate_loss(totals, self.criterion(output, masks, distances))
-            predictions = torch.sigmoid(output.mask_logits) >= self.config.threshold
-            for target, prediction in zip(
-                masks.cpu().numpy(), predictions.cpu().numpy(), strict=True
-            ):
+            if isinstance(self.criterion, HoVerLoss):
+                self._accumulate_loss(
+                    totals, self.criterion(output, masks, targets[2], targets[3])
+                )
+            else:
+                self._accumulate_loss(totals, self.criterion(output, masks, targets[2]))
+            mask_probs = torch.sigmoid(output.mask_logits).cpu().numpy()
+            predictions = mask_probs >= self.config.threshold
+            truth_masks = masks.cpu().numpy()
+            for target, prediction in zip(truth_masks, predictions, strict=True):
                 metrics.append(calculate_metrics(target[0], prediction[0]))
+            if compute_pq and "instances" in batch:
+                truth_instances = batch["instances"].cpu().numpy()
+                if output.hv_map is not None:
+                    hv_maps = output.hv_map.cpu().numpy()
+                    for idx, truth_inst in enumerate(truth_instances):
+                        pred_inst = postprocess_hover_instances(
+                            mask_probs[idx, 0],
+                            hv_maps[idx],
+                            self.config.threshold,
+                            self.config.peak_threshold,
+                            self.config.min_instance_area,
+                            self.config.distance_smoothing_sigma,
+                            self.config.peak_window_size,
+                        )
+                        pq_scores.append(calculate_instance_metrics(truth_inst, pred_inst).pq)
+                else:
+                    dist_maps = (
+                        torch.sigmoid(output.distance)
+                        if self.config.distance_activation == "sigmoid"
+                        else output.distance
+                    ).cpu().numpy()
+                    for idx, truth_inst in enumerate(truth_instances):
+                        pred_inst = postprocess_instances(
+                            mask_probs[idx, 0],
+                            np.clip(dist_maps[idx, 0], 0.0, 1.0),
+                            self.config.threshold,
+                            self.config.peak_threshold,
+                            self.config.min_instance_area,
+                            self.config.distance_smoothing_sigma,
+                            self.config.peak_window_size,
+                        )
+                        pq_scores.append(calculate_instance_metrics(truth_inst, pred_inst).pq)
         return self._epoch_result(
             totals,
             dice=float(np.mean([metric["Dice"] for metric in metrics])),
             iou=float(np.mean([metric["IoU"] for metric in metrics])),
+            pq=float(np.mean(pq_scores)) if pq_scores else 0.0,
         )
 
     def checkpoint_state(self, epoch: int) -> dict[str, Any]:
@@ -156,7 +302,9 @@ class Trainer:
             tuple[str, np.ndarray[Any, np.dtype[np.uint32]], int, int, float],
             np.random.get_state(legacy=True),
         )
-        return {
+        loaders = getattr(self, "loaders", None)
+        generator = getattr(loaders, "generator", None) if loaders is not None else None
+        state: dict[str, Any] = {
             "format_version": 3,
             "artifact_type": "attn-dist-training",
             "epoch": epoch,
@@ -165,6 +313,7 @@ class Trainer:
             "scheduler_state_dict": self.scheduler.state_dict(),
             "scaler_state_dict": self.scaler.state_dict(),
             "best_iou": self.best_iou,
+            "best_pq": getattr(self, "best_pq", -1.0),
             "stale_epochs": self.stale_epochs,
             "config": self.config.as_serializable_dict(),
             "torch_rng_state": torch.get_rng_state(),
@@ -178,7 +327,14 @@ class Trainer:
                 "has_gauss": int(numpy_rng_state[3]),
                 "cached_gaussian": float(numpy_rng_state[4]),
             },
+            "python_rng_state": repr(random.getstate()),
         }
+        ema = getattr(self, "ema_state", None)
+        if ema is not None:
+            state["ema_state_dict"] = {k: v.detach().cpu() for k, v in ema.items()}
+        if generator is not None:
+            state["dataloader_generator_state"] = generator.get_state()
+        return state
 
     @staticmethod
     def _save_state(path: Path, state: dict[str, Any]) -> None:
@@ -219,15 +375,17 @@ class Trainer:
                 "format_version": 2,
                 "artifact_type": "attn-dist-inference",
                 "epoch": epoch,
-                "model_state_dict": self.model.state_dict(),
+                "model_state_dict": self._export_state_dict(),
                 "config": self.config.as_serializable_dict(),
                 "model_contract": {
                     "distance_activation": self.config.distance_activation,
+                    "model_name": self.config.model_name,
                 },
                 "validation": {
                     "loss": validation.loss,
                     "dice": validation.dice,
                     "iou": validation.iou,
+                    "pq": validation.pq,
                 },
                 "postprocessing": PostprocessConfig(
                     mask_threshold=self.config.threshold,
@@ -259,7 +417,18 @@ class Trainer:
         self.scaler.load_state_dict(checkpoint["scaler_state_dict"])
         self.start_epoch = int(checkpoint["epoch"]) + 1
         self.best_iou = float(checkpoint["best_iou"])
+        self.best_pq = float(checkpoint.get("best_pq", -1.0))
         self.stale_epochs = int(checkpoint.get("stale_epochs", 0))
+        ema_state = checkpoint.get("ema_state_dict")
+        ema_target = getattr(self, "ema_state", None)
+        if isinstance(ema_state, dict) and ema_target is not None:
+            for name, tensor in ema_state.items():
+                if name in ema_target:
+                    ema_target[name] = tensor.to(self.config.device)
+        loader_gen = getattr(getattr(self, "loaders", None), "generator", None)
+        gen_state = checkpoint.get("dataloader_generator_state")
+        if loader_gen is not None and isinstance(gen_state, torch.Tensor):
+            loader_gen.set_state(gen_state)
         torch.set_rng_state(checkpoint["torch_rng_state"])
         numpy_rng_state = checkpoint.get("numpy_rng_state")
         if not isinstance(numpy_rng_state, dict):
@@ -296,6 +465,7 @@ class Trainer:
             "validation_deep_supervision_loss": validation.deep_supervision_loss,
             "validation_dice": validation.dice,
             "validation_iou": validation.iou,
+            "validation_pq": validation.pq,
             "learning_rate": self.optimizer.param_groups[0]["lr"],
         }
         csv_path = self.config.log_dir / "metrics.csv"
@@ -315,25 +485,38 @@ class Trainer:
                 train_result = self.train_epoch(epoch)
                 validation_result = self.validate()
                 self.scheduler.step()
-                improved = validation_result.iou > self.best_iou
-                if improved:
-                    self.best_iou = validation_result.iou
-                    self.stale_epochs = 0
+                use_pq = getattr(self.config, "selection_metric", "iou") == "pq"
+                if use_pq:
+                    improved = validation_result.pq > self.best_pq
+                    if improved:
+                        self.best_pq = validation_result.pq
+                        self.best_iou = max(self.best_iou, validation_result.iou)
+                        self.stale_epochs = 0
+                    else:
+                        self.stale_epochs += 1
+                    best_name = "best_pq.pt"
                 else:
-                    self.stale_epochs += 1
+                    improved = validation_result.iou > self.best_iou
+                    if improved:
+                        self.best_iou = validation_result.iou
+                        self.stale_epochs = 0
+                    else:
+                        self.stale_epochs += 1
+                    best_name = "best_iou.pt"
                 self._record(epoch, train_result, validation_result)
                 self.save_training_checkpoint(self.config.checkpoint_dir / "last_model.pt", epoch)
                 if improved:
                     self.save_inference_checkpoint(
-                        self.config.checkpoint_dir / "best_iou.pt", epoch, validation_result
+                        self.config.checkpoint_dir / best_name, epoch, validation_result
                     )
                 LOGGER.info(
-                    "epoch=%d train_loss=%.4f val_loss=%.4f val_dice=%.4f val_iou=%.4f",
+                    "epoch=%d train_loss=%.4f val_loss=%.4f val_dice=%.4f val_iou=%.4f val_pq=%.4f",
                     epoch + 1,
                     train_result.loss,
                     validation_result.loss,
                     validation_result.dice,
                     validation_result.iou,
+                    validation_result.pq,
                 )
                 if (
                     self.config.early_stopping_patience > 0

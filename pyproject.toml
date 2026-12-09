@@ -15,7 +15,7 @@ authors = [
   {name = "Alan Joseph"},
 ]
 dependencies = [
-  "fastapi>=0.139,<0.140",
+  "fastapi>=0.139,<0.163",
   "matplotlib>=3.8,<4",
   "numpy>=1.26,<3",
   "opencv-python-headless>=4.9,<5",

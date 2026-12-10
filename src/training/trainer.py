@@ -19,11 +19,18 @@ from torch.optim.lr_scheduler import CosineAnnealingLR, LinearLR, LRScheduler, S
 from torch.utils.tensorboard import SummaryWriter
 from tqdm import tqdm
 
+from src.apple_silicon import (
+    configure_apple_silicon_runtime,
+    empty_mps_cache,
+    maybe_cooldown_for_thermals,
+    prevent_idle_sleep,
+    thermal_state_label,
+)
 from src.config import Config
 from src.inference import PostprocessConfig, postprocess_hover_instances, postprocess_instances
 from src.training.data import DataLoaders
 from src.utils.losses import AttnDistComboLoss, HoVerLoss, LossOutput
-from src.utils.metrics import calculate_instance_metrics, calculate_metrics
+from src.utils.metrics import calculate_instance_metrics
 
 LOGGER = logging.getLogger(__name__)
 
@@ -44,6 +51,7 @@ class EpochResult:
 class Trainer:
     def __init__(self, config: Config, model: nn.Module, loaders: DataLoaders) -> None:
         self.config = config
+        configure_apple_silicon_runtime(config)
         self.model = model.to(config.device)
         self.loaders = loaders
         self.is_hover = config.model_name == "hover-attn-dist"
@@ -149,9 +157,12 @@ class Trainer:
                     state[name] = tensor.detach().clone()
         return state
 
-    def _autocast(self) -> AbstractContextManager[None]:
+    def _autocast(self) -> AbstractContextManager[Any]:
         if self.config.device.type == "cuda":
             return torch.amp.autocast("cuda")
+        if self.config.device.type == "mps" and getattr(self.config, "amp", False):
+            # M-series supports native bfloat16 with FP32 exponent range (no GradScaler needed).
+            return torch.amp.autocast("mps", dtype=torch.bfloat16)
         return nullcontext()
 
     def _batch_targets(self, batch: dict[str, torch.Tensor]) -> tuple[Any, ...]:
@@ -184,6 +195,71 @@ class Trainer:
             totals[name].append(float(value.detach()))
 
     @staticmethod
+    def _accumulate_loss_tensors(
+        totals: dict[str, torch.Tensor] | None, output: LossOutput
+    ) -> dict[str, torch.Tensor]:
+        components = {
+            "loss": output.total.detach().float(),
+            "mask_loss": output.mask.detach().float(),
+            "distance_loss": output.distance.detach().float(),
+            "distance_foreground_loss": output.distance_foreground.detach().float(),
+            "distance_background_loss": output.distance_background.detach().float(),
+            "deep_supervision_loss": output.deep_supervision.detach().float(),
+        }
+        if totals is None:
+            return dict(components)
+        for name, value in components.items():
+            totals[name] = totals[name] + value
+        return totals
+
+    @staticmethod
+    def _finalize_tensor_epoch(
+        totals: dict[str, torch.Tensor] | None,
+        count: int,
+        **metrics: float,
+    ) -> EpochResult:
+        if totals is None or count < 1:
+            return EpochResult(
+                loss=float("nan"),
+                dice=metrics.get("dice", 0.0),
+                iou=metrics.get("iou", 0.0),
+                pq=metrics.get("pq", 0.0),
+            )
+        stacked = torch.stack(list(totals.values())).cpu() / float(count)
+        means = {
+            name: float(value)
+            for name, value in zip(totals.keys(), stacked.tolist(), strict=True)
+        }
+        return EpochResult(
+            loss=means["loss"],
+            mask_loss=means["mask_loss"],
+            distance_loss=means["distance_loss"],
+            distance_foreground_loss=means["distance_foreground_loss"],
+            distance_background_loss=means["distance_background_loss"],
+            deep_supervision_loss=means["deep_supervision_loss"],
+            dice=metrics.get("dice", 0.0),
+            iou=metrics.get("iou", 0.0),
+            pq=metrics.get("pq", 0.0),
+        )
+
+    @staticmethod
+    def _batch_binary_dice_iou(
+        truth_masks: torch.Tensor, mask_logits: torch.Tensor, threshold: float
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        true_b = truth_masks[:, 0] >= 0.5
+        pred_b = torch.sigmoid(mask_logits[:, 0].float()) >= threshold
+        inter = (true_b & pred_b).sum(dim=(1, 2)).float()
+        t_sum = true_b.sum(dim=(1, 2)).float()
+        p_sum = pred_b.sum(dim=(1, 2)).float()
+        union = t_sum + p_sum - inter
+        both_empty = (t_sum == 0) & (p_sum == 0)
+        dice = torch.where(
+            both_empty, torch.ones_like(inter), (2.0 * inter) / (t_sum + p_sum).clamp_min(1.0)
+        )
+        iou = torch.where(both_empty, torch.ones_like(inter), inter / union.clamp_min(1.0))
+        return dice, iou
+
+    @staticmethod
     def _epoch_result(totals: dict[str, list[float]], **metrics: float) -> EpochResult:
         return EpochResult(
             loss=float(np.mean(totals["loss"])),
@@ -210,12 +286,16 @@ class Trainer:
 
     def train_epoch(self, epoch: int) -> EpochResult:
         self.model.train()
-        totals = self._loss_totals()
+        totals: dict[str, torch.Tensor] | None = None
+        accum_steps = max(1, int(getattr(self.config, "grad_accum_steps", 1)))
+        total_batches = len(self.loaders.train)
+        window_start = 0
+        self.optimizer.zero_grad(set_to_none=True)
         progress = tqdm(self.loaders.train, desc=f"Epoch {epoch + 1}/{self.config.epochs} train")
-        for batch in progress:
+        for step_idx, batch in enumerate(progress):
             targets = self._batch_targets(batch)
             images = targets[0]
-            self.optimizer.zero_grad(set_to_none=True)
+            window_size = max(1, min(accum_steps, total_batches - window_start))
             with self._autocast():
                 if isinstance(self.criterion, HoVerLoss):
                     loss_output = self.criterion(
@@ -224,44 +304,67 @@ class Trainer:
                 else:
                     loss_output = self.criterion(self.model(images), targets[1], targets[2])
                 loss = loss_output.total
-            if not torch.isfinite(loss):
-                raise FloatingPointError(f"Non-finite training loss at epoch {epoch + 1}")
-            self.scaler.scale(loss).backward()
-            self.scaler.unscale_(self.optimizer)
-            nn.utils.clip_grad_norm_(self.model.parameters(), self.config.gradient_clip)
-            self.scaler.step(self.optimizer)
-            self.scaler.update()
-            self._update_ema()
-            self._accumulate_loss(totals, loss_output)
-            progress.set_postfix(loss=f"{totals['loss'][-1]:.4f}")
-        return self._epoch_result(totals)
+                scaled_loss = loss / float(window_size) if window_size > 1 else loss
+            self.scaler.scale(scaled_loss).backward()
+            totals = self._accumulate_loss_tensors(totals, loss_output)
+
+            is_step_boundary = ((step_idx + 1 - window_start) >= accum_steps) or (
+                step_idx + 1 == total_batches
+            )
+            if is_step_boundary:
+                self.scaler.unscale_(self.optimizer)
+                nn.utils.clip_grad_norm_(self.model.parameters(), self.config.gradient_clip)
+                self.scaler.step(self.optimizer)
+                self.scaler.update()
+                self._update_ema()
+                self.optimizer.zero_grad(set_to_none=True)
+                window_start = step_idx + 1
+                step_loss = float(totals["loss"].detach())
+                if not np.isfinite(step_loss):
+                    raise FloatingPointError(f"Non-finite training loss at epoch {epoch + 1}")
+                batch_loss = float(loss.detach())
+                progress.set_postfix(loss=f"{batch_loss:.4f}")
+        empty_mps_cache(self.config.device)
+        return self._finalize_tensor_epoch(totals, total_batches)
 
     @torch.inference_mode()
-    def validate(self) -> EpochResult:
+    def validate(self, epoch: int | None = None) -> EpochResult:
         self.model.eval()
-        totals = self._loss_totals()
-        metrics: list[dict[str, float]] = []
+        totals: dict[str, torch.Tensor] | None = None
+        dice_sum: torch.Tensor | None = None
+        iou_sum: torch.Tensor | None = None
+        sample_count = 0
+        batch_count = 0
         pq_scores: list[float] = []
-        compute_pq = getattr(self.config, "selection_metric", "iou") == "pq"
+        compute_pq_cfg = getattr(self.config, "selection_metric", "iou") == "pq"
+        pq_every = max(1, int(getattr(self.config, "val_pq_every", 1)))
+        is_final = epoch is not None and (epoch + 1) >= self.config.epochs
+        compute_pq = compute_pq_cfg and (
+            epoch is None or (epoch % pq_every == 0) or is_final
+        )
         for batch in tqdm(self.loaders.validation, desc="validation"):
+            batch_count += 1
             targets = self._batch_targets(batch)
             images, masks = targets[0], targets[1]
-            output = self.model(images)
-            if isinstance(self.criterion, HoVerLoss):
-                self._accumulate_loss(
-                    totals, self.criterion(output, masks, targets[2], targets[3])
-                )
-            else:
-                self._accumulate_loss(totals, self.criterion(output, masks, targets[2]))
-            mask_probs = torch.sigmoid(output.mask_logits).cpu().numpy()
-            predictions = mask_probs >= self.config.threshold
-            truth_masks = masks.cpu().numpy()
-            for target, prediction in zip(truth_masks, predictions, strict=True):
-                metrics.append(calculate_metrics(target[0], prediction[0]))
+            with self._autocast():
+                output = self.model(images)
+                if isinstance(self.criterion, HoVerLoss):
+                    loss_output = self.criterion(output, masks, targets[2], targets[3])
+                else:
+                    loss_output = self.criterion(output, masks, targets[2])
+            totals = self._accumulate_loss_tensors(totals, loss_output)
+            batch_dice, batch_iou = self._batch_binary_dice_iou(
+                masks, output.mask_logits, self.config.threshold
+            )
+            dice_sum = batch_dice.sum() if dice_sum is None else dice_sum + batch_dice.sum()
+            iou_sum = batch_iou.sum() if iou_sum is None else iou_sum + batch_iou.sum()
+            sample_count += int(masks.shape[0])
+
             if compute_pq and "instances" in batch:
+                mask_probs = torch.sigmoid(output.mask_logits.float()).cpu().numpy()
                 truth_instances = batch["instances"].cpu().numpy()
                 if output.hv_map is not None:
-                    hv_maps = output.hv_map.cpu().numpy()
+                    hv_maps = output.hv_map.float().cpu().numpy()
                     for idx, truth_inst in enumerate(truth_instances):
                         pred_inst = postprocess_hover_instances(
                             mask_probs[idx, 0],
@@ -274,11 +377,12 @@ class Trainer:
                         )
                         pq_scores.append(calculate_instance_metrics(truth_inst, pred_inst).pq)
                 else:
-                    dist_maps = (
-                        torch.sigmoid(output.distance)
+                    dist_tensor = (
+                        torch.sigmoid(output.distance.float())
                         if self.config.distance_activation == "sigmoid"
-                        else output.distance
-                    ).cpu().numpy()
+                        else output.distance.float()
+                    )
+                    dist_maps = dist_tensor.cpu().numpy()
                     for idx, truth_inst in enumerate(truth_instances):
                         pred_inst = postprocess_instances(
                             mask_probs[idx, 0],
@@ -290,10 +394,14 @@ class Trainer:
                             self.config.peak_window_size,
                         )
                         pq_scores.append(calculate_instance_metrics(truth_inst, pred_inst).pq)
-        return self._epoch_result(
+        mean_dice = float(dice_sum.item()) / max(sample_count, 1) if dice_sum is not None else 0.0
+        mean_iou = float(iou_sum.item()) / max(sample_count, 1) if iou_sum is not None else 0.0
+        empty_mps_cache(self.config.device)
+        return self._finalize_tensor_epoch(
             totals,
-            dice=float(np.mean([metric["Dice"] for metric in metrics])),
-            iou=float(np.mean([metric["IoU"] for metric in metrics])),
+            batch_count,
+            dice=mean_dice,
+            iou=mean_iou,
             pq=float(np.mean(pq_scores)) if pq_scores else 0.0,
         )
 
@@ -480,49 +588,67 @@ class Trainer:
                 self.writer.add_scalar(name, value, epoch)
 
     def fit(self) -> None:
+        prevent_sleep = bool(getattr(self.config, "prevent_sleep", True))
+        thermal_guard = bool(getattr(self.config, "thermal_guard", True))
+        pq_every = max(1, int(getattr(self.config, "val_pq_every", 1)))
         try:
-            for epoch in range(self.start_epoch, self.config.epochs):
-                train_result = self.train_epoch(epoch)
-                validation_result = self.validate()
-                self.scheduler.step()
-                use_pq = getattr(self.config, "selection_metric", "iou") == "pq"
-                if use_pq:
-                    improved = validation_result.pq > self.best_pq
-                    if improved:
-                        self.best_pq = validation_result.pq
-                        self.best_iou = max(self.best_iou, validation_result.iou)
-                        self.stale_epochs = 0
+            with prevent_idle_sleep(prevent_sleep, self.config.device):
+                for epoch in range(self.start_epoch, self.config.epochs):
+                    train_result = self.train_epoch(epoch)
+                    validation_result = self.validate(epoch=epoch)
+                    self.scheduler.step()
+                    use_pq = getattr(self.config, "selection_metric", "iou") == "pq"
+                    is_final = (epoch + 1) >= self.config.epochs
+                    pq_evaluated = (not use_pq) or (epoch % pq_every == 0) or is_final
+                    if use_pq:
+                        best_name = "best_pq.pt"
+                        if pq_evaluated and validation_result.pq > self.best_pq:
+                            improved = True
+                            self.best_pq = validation_result.pq
+                            self.best_iou = max(self.best_iou, validation_result.iou)
+                            self.stale_epochs = 0
+                        else:
+                            improved = False
+                            if pq_evaluated:
+                                self.stale_epochs += 1
                     else:
-                        self.stale_epochs += 1
-                    best_name = "best_pq.pt"
-                else:
-                    improved = validation_result.iou > self.best_iou
-                    if improved:
-                        self.best_iou = validation_result.iou
-                        self.stale_epochs = 0
-                    else:
-                        self.stale_epochs += 1
-                    best_name = "best_iou.pt"
-                self._record(epoch, train_result, validation_result)
-                self.save_training_checkpoint(self.config.checkpoint_dir / "last_model.pt", epoch)
-                if improved:
-                    self.save_inference_checkpoint(
-                        self.config.checkpoint_dir / best_name, epoch, validation_result
+                        best_name = "best_iou.pt"
+                        improved = validation_result.iou > self.best_iou
+                        if improved:
+                            self.best_iou = validation_result.iou
+                            self.stale_epochs = 0
+                        else:
+                            self.stale_epochs += 1
+                    self._record(epoch, train_result, validation_result)
+                    self.save_training_checkpoint(
+                        self.config.checkpoint_dir / "last_model.pt", epoch
                     )
-                LOGGER.info(
-                    "epoch=%d train_loss=%.4f val_loss=%.4f val_dice=%.4f val_iou=%.4f val_pq=%.4f",
-                    epoch + 1,
-                    train_result.loss,
-                    validation_result.loss,
-                    validation_result.dice,
-                    validation_result.iou,
-                    validation_result.pq,
-                )
-                if (
-                    self.config.early_stopping_patience > 0
-                    and self.stale_epochs >= self.config.early_stopping_patience
-                ):
-                    LOGGER.info("Early stopping after %d stale epochs", self.stale_epochs)
-                    break
+                    if improved:
+                        self.save_inference_checkpoint(
+                            self.config.checkpoint_dir / best_name, epoch, validation_result
+                        )
+                    thermal_state = maybe_cooldown_for_thermals(self.config.device, thermal_guard)
+                    thermal_suffix = (
+                        f" thermal={thermal_state_label(thermal_state)}"
+                        if thermal_state >= 0
+                        else ""
+                    )
+                    LOGGER.info(
+                        "epoch=%d train_loss=%.4f val_loss=%.4f val_dice=%.4f val_iou=%.4f "
+                        "val_pq=%.4f%s",
+                        epoch + 1,
+                        train_result.loss,
+                        validation_result.loss,
+                        validation_result.dice,
+                        validation_result.iou,
+                        validation_result.pq,
+                        thermal_suffix,
+                    )
+                    if (
+                        self.config.early_stopping_patience > 0
+                        and self.stale_epochs >= self.config.early_stopping_patience
+                    ):
+                        LOGGER.info("Early stopping after %d stale epochs", self.stale_epochs)
+                        break
         finally:
             self.writer.close()

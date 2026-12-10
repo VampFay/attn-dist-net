@@ -39,6 +39,7 @@ node_modules/
 data/
 outputs/
 outputs_v2/
+outputs_*/
 test_outputs/
 error_screenshot-logs/
 report-imgs/

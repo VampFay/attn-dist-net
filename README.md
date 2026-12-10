@@ -3,7 +3,7 @@
 [![CI](https://github.com/VampFay/attn-dist-net/actions/workflows/quality.yml/badge.svg)](https://github.com/VampFay/attn-dist-net/actions/workflows/quality.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11 | 3.12](https://img.shields.io/badge/Python-3.11%20%7C%203.12-3776AB.svg)](pyproject.toml)
-[![Tests: 162](https://img.shields.io/badge/Tests-162%20passed-brightgreen.svg)](tests/)
+[![Tests: 170](https://img.shields.io/badge/Tests-170%20passed-brightgreen.svg)](tests/)
 [![Container: Distroless 65532:65532](https://img.shields.io/badge/Container-Distroless%2065532%3A65532-2496ED.svg)](Dockerfile)
 [![Security: CodeQL | Trivy | CycloneDX SBOM](https://img.shields.io/badge/Security-CodeQL%20%7C%20Trivy%20%7C%20CycloneDX%20SBOM-0A7BBB.svg)](SECURITY.md)
 

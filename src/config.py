@@ -58,6 +58,12 @@ class Config:
     hv_loss_weight: float = 1.0
     msge_loss_weight: float = 1.0
     type_loss_weight: float = 1.0
+    grad_accum_steps: int = 1
+    amp: bool = False
+    val_pq_every: int = 1
+    mps_memory_fraction: float = 0.0
+    thermal_guard: bool = True
+    prevent_sleep: bool = True
     data_dir: Path = field(
         default_factory=lambda: Path(os.getenv("ATTNDIST_DATA_DIR", "data/pannuke"))
     )
@@ -93,6 +99,10 @@ class Config:
             raise ValueError("Selection metric must be 'iou' or 'pq'")
         if self.num_classes < 1:
             raise ValueError("num_classes must be positive")
+        if self.grad_accum_steps < 1 or self.val_pq_every < 1:
+            raise ValueError("grad_accum_steps and val_pq_every must be positive")
+        if not 0.0 <= self.mps_memory_fraction <= 1.0:
+            raise ValueError("mps_memory_fraction must be in the interval [0, 1]")
 
     @property
     def checkpoint_dir(self) -> Path:

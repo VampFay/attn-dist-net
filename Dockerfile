@@ -5,12 +5,13 @@ RUN npm ci --no-audit --no-fund
 COPY web/ ./
 RUN npm run build
 
-FROM cgr.dev/chainguard/wolfi-base:latest@sha256:02dab76bd852a70556b5b2002195c8a5fdab77d323c433bf6642aab080489795 AS python-build
+FROM cgr.dev/chainguard/wolfi-base:latest AS python-build
 ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PYTHONDONTWRITEBYTECODE=1
-RUN apk add --no-cache \
-      python-3.12=3.12.13-r10 \
-      py3.12-pip=26.1.2-r1
+RUN apk upgrade --no-cache \
+    && apk add --no-cache \
+      python-3.12 \
+      py3.12-pip
 WORKDIR /build
 COPY requirements.lock ./
 RUN --mount=type=cache,target=/root/.cache/pip \
@@ -23,9 +24,10 @@ RUN python3.12 -m pip install --target=/runtime/app/site-packages \
       --no-deps --no-build-isolation . \
     && mkdir -p /runtime/models /runtime/audit
 
-FROM cgr.dev/chainguard/wolfi-base:latest@sha256:02dab76bd852a70556b5b2002195c8a5fdab77d323c433bf6642aab080489795 AS runtime
-RUN apk add --no-cache \
-      python-3.12=3.12.13-r10 \
+FROM cgr.dev/chainguard/wolfi-base:latest AS runtime
+RUN apk upgrade --no-cache \
+    && apk add --no-cache \
+      python-3.12 \
     && apk del wolfi-base apk-tools \
     && rm -f /bin/sh /bin/busybox
 ENV ATTNDIST_ENABLE_DOCS=0 \

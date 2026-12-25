@@ -30,6 +30,13 @@ def test_decode_image_returns_pixels_and_provenance() -> None:
     assert len(decoded.sha256) == 64
 
 
+def test_decode_image_accepts_case_insensitive_mime_with_parameters() -> None:
+    decoded = decode_image(encoded_image("PNG"), "IMAGE/PNG; charset=binary", max_pixels=100)
+
+    assert decoded.format == "PNG"
+    assert decoded.pixels.shape == (8, 9, 3)
+
+
 def test_decode_image_rejects_declared_format_mismatch() -> None:
     with pytest.raises(ImageInputError, match="does not contain") as captured:
         decode_image(encoded_image("BMP"), "image/png", max_pixels=100)

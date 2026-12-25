@@ -16,9 +16,10 @@ class DiceLoss(nn.Module):
         self.smooth = smooth
 
     def forward(self, logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-        probability = torch.sigmoid(logits)
-        intersection = (probability * target).sum(dim=(2, 3))
-        denominator = probability.sum(dim=(2, 3)) + target.sum(dim=(2, 3))
+        probability = torch.sigmoid(logits.float())
+        target_f = target.float()
+        intersection = (probability * target_f).sum(dim=(2, 3))
+        denominator = probability.sum(dim=(2, 3)) + target_f.sum(dim=(2, 3))
         return 1 - ((2 * intersection + self.smooth) / (denominator + self.smooth)).mean()
 
 

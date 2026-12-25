@@ -16,7 +16,12 @@ import torch
 from tqdm import tqdm
 
 from src.config import Config, select_device
-from src.inference import AttnDistInference, PostprocessConfig, postprocess_instances
+from src.inference import (
+    AttnDistInference,
+    PostprocessConfig,
+    postprocess_hover_instances,
+    postprocess_instances,
+)
 from src.training.data import official_fold_split
 from src.utils.metrics import calculate_instance_metrics, calculate_metrics
 
@@ -94,12 +99,26 @@ def selected_positions(sample_count: int, search_samples: int, seed: int) -> np.
     return np.sort(generator.choice(sample_count, size=search_samples, replace=False))
 
 
+def is_hover_checkpoint(checkpoint_path: Path) -> bool:
+    payload = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+    saved_config = payload.get("config", {})
+    model_contract = payload.get("model_contract", {})
+    model_name = model_contract.get("model_name", saved_config.get("model_name", "attn-dist"))
+    return str(model_name) == "hover-attn-dist"
+
+
 def cache_identity(
-    checkpoint: Path, data_dir: Path, validation_ids: np.ndarray, use_tta: bool
+    checkpoint: Path,
+    data_dir: Path,
+    validation_ids: np.ndarray,
+    use_tta: bool,
+    *,
+    is_hover: bool = False,
 ) -> dict[str, Any]:
     manifest = data_dir / "manifest.json"
     return {
         "format": "attn-dist-prediction-cache-v1",
+        "model_type": "hover" if is_hover else "distance",
         "checkpoint_sha256": sha256(checkpoint),
         "dataset_manifest_sha256": sha256(manifest) if manifest.is_file() else None,
         "fold": "validation",
@@ -114,10 +133,17 @@ def valid_cache(cache_dir: Path, identity: dict[str, Any]) -> bool:
     metadata_path = cache_dir / "metadata.json"
     if not metadata_path.is_file():
         return False
+    is_hover = identity.get("model_type") == "hover"
+    secondary_name = "hv_maps.npy" if is_hover else "distances.npy"
+    expected_secondary_shape = (
+        (identity["samples"], 2, 256, 256)
+        if is_hover
+        else (identity["samples"], 256, 256)
+    )
     try:
         metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
         masks = np.load(cache_dir / "masks.npy", mmap_mode="r")
-        distances = np.load(cache_dir / "distances.npy", mmap_mode="r")
+        secondary = np.load(cache_dir / secondary_name, mmap_mode="r")
         indices = np.load(cache_dir / "indices.npy")
     except (OSError, ValueError, json.JSONDecodeError):
         return False
@@ -125,9 +151,9 @@ def valid_cache(cache_dir: Path, identity: dict[str, Any]) -> bool:
     return bool(
         metadata == identity
         and masks.shape == expected_shape
-        and distances.shape == expected_shape
+        and secondary.shape == expected_secondary_shape
         and masks.dtype == np.float32
-        and distances.dtype == np.float32
+        and secondary.dtype == np.float32
         and hashlib.sha256(indices.tobytes()).hexdigest() == identity["indices_sha256"]
     )
 
@@ -140,7 +166,9 @@ def build_prediction_cache(
     identity: dict[str, Any],
     use_tta: bool,
 ) -> None:
-    required = len(validation_ids) * 256 * 256 * np.dtype(np.float32).itemsize * 2
+    is_hover = identity.get("model_type") == "hover"
+    channels = 3 if is_hover else 2
+    required = len(validation_ids) * 256 * 256 * np.dtype(np.float32).itemsize * channels
     cache_dir.mkdir(parents=True, exist_ok=True)
     if shutil.disk_usage(cache_dir).free < int(required * 1.1):
         raise OSError(f"Prediction cache requires at least {required * 1.1 / 2**30:.1f} GiB free")
@@ -150,11 +178,11 @@ def build_prediction_cache(
         dtype=np.float32,
         shape=(len(validation_ids), 256, 256),
     )
-    distances = np.lib.format.open_memmap(
-        cache_dir / "distances.npy",
+    secondary = np.lib.format.open_memmap(
+        cache_dir / ("hv_maps.npy" if is_hover else "distances.npy"),
         mode="w+",
         dtype=np.float32,
-        shape=(len(validation_ids), 256, 256),
+        shape=(len(validation_ids), 2, 256, 256) if is_hover else (len(validation_ids), 256, 256),
     )
     np.save(cache_dir / "indices.npy", validation_ids)
     engine = AttnDistInference.from_checkpoint(checkpoint, select_device())
@@ -167,9 +195,9 @@ def build_prediction_cache(
         for local_idx, prediction in enumerate(predictions):
             position = offset + local_idx
             masks[position] = prediction["mask"]
-            distances[position] = prediction["dist_map"]
+            secondary[position] = prediction["hv_map"] if is_hover else prediction["dist_map"]
     masks.flush()
-    distances.flush()
+    secondary.flush()
     atomic_json(cache_dir / "metadata.json", identity)
 
 
@@ -182,13 +210,16 @@ def _init_worker(
     validation_ids: np.ndarray,
     positions: np.ndarray,
     include_aji: bool,
+    is_hover: bool = False,
 ) -> None:
+    secondary_name = "hv_maps.npy" if is_hover else "distances.npy"
     _WORKER_STATE["masks"] = np.load(Path(cache_dir) / "masks.npy", mmap_mode="r")
-    _WORKER_STATE["distances"] = np.load(Path(cache_dir) / "distances.npy", mmap_mode="r")
+    _WORKER_STATE["secondary"] = np.load(Path(cache_dir) / secondary_name, mmap_mode="r")
     _WORKER_STATE["instances"] = np.load(instances_path, mmap_mode="r")
     _WORKER_STATE["validation_ids"] = validation_ids
     _WORKER_STATE["positions"] = positions
     _WORKER_STATE["include_aji"] = include_aji
+    _WORKER_STATE["is_hover"] = is_hover
 
 
 def _worker_score(settings: PostprocessConfig) -> dict[str, float]:
@@ -196,10 +227,11 @@ def _worker_score(settings: PostprocessConfig) -> dict[str, float]:
         settings,
         _WORKER_STATE["positions"],
         _WORKER_STATE["masks"],
-        _WORKER_STATE["distances"],
+        _WORKER_STATE["secondary"],
         _WORKER_STATE["instances"],
         _WORKER_STATE["validation_ids"],
         include_aji=bool(_WORKER_STATE["include_aji"]),
+        is_hover=bool(_WORKER_STATE["is_hover"]),
     )
 
 
@@ -212,6 +244,7 @@ def score_settings(
     validation_ids: np.ndarray,
     *,
     include_aji: bool = True,
+    is_hover: bool = False,
 ) -> dict[str, float]:
     totals = {
         "dice": 0.0,
@@ -223,15 +256,26 @@ def score_settings(
     }
     started = time.perf_counter()
     for position in positions:
-        prediction = postprocess_instances(
-            masks[position],
-            distances[position],
-            settings.mask_threshold,
-            settings.peak_threshold,
-            settings.min_size,
-            settings.gaussian_sigma,
-            settings.peak_window_size,
-        )
+        if is_hover:
+            prediction = postprocess_hover_instances(
+                masks[position],
+                distances[position],
+                settings.mask_threshold,
+                settings.peak_threshold,
+                settings.min_size,
+                settings.gaussian_sigma,
+                settings.peak_window_size,
+            )
+        else:
+            prediction = postprocess_instances(
+                masks[position],
+                distances[position],
+                settings.mask_threshold,
+                settings.peak_threshold,
+                settings.min_size,
+                settings.gaussian_sigma,
+                settings.peak_window_size,
+            )
         truth = instances[validation_ids[position]]
         instance_metrics = calculate_instance_metrics(truth, prediction)
         semantic = calculate_metrics(truth > 0, masks[position] >= settings.mask_threshold)
@@ -307,13 +351,17 @@ def main() -> None:
     _, validation_ids, _ = official_fold_split(
         folds, config.train_fold, config.validation_fold, config.test_fold
     )
-    identity = cache_identity(args.checkpoint, config.data_dir, validation_ids, args.tta)
+    is_hover = is_hover_checkpoint(args.checkpoint)
+    identity = cache_identity(
+        args.checkpoint, config.data_dir, validation_ids, args.tta, is_hover=is_hover
+    )
     if args.rebuild_cache or not valid_cache(args.cache, identity):
         build_prediction_cache(
             args.checkpoint, args.cache, images, validation_ids, identity, args.tta
         )
     masks = np.load(args.cache / "masks.npy", mmap_mode="r")
-    distances = np.load(args.cache / "distances.npy", mmap_mode="r")
+    secondary_name = "hv_maps.npy" if is_hover else "distances.npy"
+    secondary = np.load(args.cache / secondary_name, mmap_mode="r")
     positions = selected_positions(len(validation_ids), args.search_samples, args.seed)
     grid = [
         PostprocessConfig(mask, peak, size, sigma, window)
@@ -335,6 +383,7 @@ def main() -> None:
                 validation_ids,
                 positions,
                 False,
+                is_hover,
             ),
         ) as executor:
             coarse = list(
@@ -346,10 +395,11 @@ def main() -> None:
                 settings,
                 positions,
                 masks,
-                distances,
+                secondary,
                 instances,
                 validation_ids,
                 include_aji=False,
+                is_hover=is_hover,
             )
             for settings in tqdm(grid, desc="coarse search")
         ]
@@ -369,7 +419,15 @@ def main() -> None:
         finalist_settings.append(baseline)
     full_positions = np.arange(len(validation_ids), dtype=np.int64)
     finalists = [
-        score_settings(settings, full_positions, masks, distances, instances, validation_ids)
+        score_settings(
+            settings,
+            full_positions,
+            masks,
+            secondary,
+            instances,
+            validation_ids,
+            is_hover=is_hover,
+        )
         for settings in tqdm(finalist_settings, desc="full validation")
     ]
     finalists.sort(key=rank_key)

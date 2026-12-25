@@ -2,7 +2,7 @@ import pytest
 import torch
 
 from src.models.attn_dist_unet import ModelOutput
-from src.utils.losses import AttnDistComboLoss, ForegroundDistanceLoss, HoVerLoss
+from src.utils.losses import AttnDistComboLoss, DiceLoss, ForegroundDistanceLoss, HoVerLoss
 
 
 def test_sigmoid_distance_activation_is_bounded() -> None:
@@ -91,3 +91,14 @@ def test_hover_loss_computes_finite_gradients_with_msge_and_types() -> None:
     assert mask_logits.grad is not None and torch.isfinite(mask_logits.grad).all()
     assert hv_map.grad is not None and torch.isfinite(hv_map.grad).all()
     assert type_logits.grad is not None and torch.isfinite(type_logits.grad).all()
+
+
+def test_dice_loss_casts_bfloat16_inputs_to_float32() -> None:
+    criterion = DiceLoss()
+    logits_f32 = torch.randn(2, 1, 16, 16)
+    target_f32 = (torch.rand(2, 1, 16, 16) > 0.5).float()
+    loss_f32 = criterion(logits_f32, target_f32)
+    loss_bf16 = criterion(logits_f32.bfloat16(), target_f32.bfloat16())
+    assert loss_bf16.dtype == torch.float32
+    assert torch.isfinite(loss_bf16)
+    assert loss_bf16.item() == pytest.approx(loss_f32.item(), abs=1e-2)

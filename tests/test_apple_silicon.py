@@ -30,7 +30,8 @@ def test_fold_batch_and_optimize_mps_args() -> None:
     assert fold_batch_for_unified_memory(16, 1, 4) == (4, 4)
     assert fold_batch_for_unified_memory(8, 1, 4) == (4, 2)
     assert fold_batch_for_unified_memory(6, 1, 4) == (3, 2)
-    assert fold_batch_for_unified_memory(5, 1, 4) == (4, 2)
+    assert fold_batch_for_unified_memory(5, 1, 4) == (5, 1)
+    assert fold_batch_for_unified_memory(7, 2, 4) == (7, 2)
     assert fold_batch_for_unified_memory(4, 1, 4) == (4, 1)
 
     profile = AppleSiliconProfile(

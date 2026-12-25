@@ -22,7 +22,7 @@ const PIPELINE_OPERATIONS = [
 interface ProcessingViewProps {
   caseId: string;
   fileName: string;
-  imageUrl: string;
+  imageUrl: string | null;
   health: HealthStatus | null;
 }
 
@@ -44,7 +44,11 @@ export function ProcessingView({caseId, fileName, imageUrl, health}: ProcessingV
           </header>
 
           <div className="relative aspect-square overflow-hidden rounded-lg border border-white/10 bg-black">
-            <img className="absolute inset-0 h-full w-full object-contain opacity-70" src={imageUrl} alt="Image being analyzed" />
+            {imageUrl ? (
+              <img className="absolute inset-0 h-full w-full object-contain opacity-70" src={imageUrl} alt="Image being analyzed" />
+            ) : (
+              <div className="absolute inset-0 flex items-center justify-center font-mono text-[10px] uppercase text-zinc-500">Preview unavailable</div>
+            )}
             <div className="absolute inset-0 grid place-items-center bg-black/35"><div className="grid h-16 w-16 place-items-center rounded-full border border-blue-500/30 bg-black/70"><Activity className="status-pulse h-7 w-7 text-blue-400" /></div></div>
           </div>
 

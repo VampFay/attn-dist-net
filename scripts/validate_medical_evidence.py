@@ -13,6 +13,7 @@ class MedicalEvidenceError(ValueError):
 
 
 ALLOWED_DOCUMENT_STATUSES = {"draft", "template", "verified_research_evidence", "approved"}
+ALLOWED_RELEASE_DISPOSITIONS = {"release_blocked", "release_approved"}
 REQUIRED_GATES = {
     "QMS",
     "INTENDED_USE",
@@ -293,7 +294,12 @@ def validate_release_manifest(root: Path, manifest_path: Path) -> int:
             if not isinstance(relative, str):
                 raise MedicalEvidenceError(f"Gate {gate.get('id')} has a non-string evidence path.")
             _inside_file(root, relative)
-    if manifest.get("disposition") == "release_approved":
+    disposition = manifest.get("disposition")
+    if disposition not in ALLOWED_RELEASE_DISPOSITIONS:
+        raise MedicalEvidenceError(
+            f"Release manifest has invalid disposition {disposition!r}."
+        )
+    if disposition == "release_approved":
         not_approved = [gate["id"] for gate in gates if gate.get("status") != "approved"]
         if not_approved:
             raise MedicalEvidenceError(

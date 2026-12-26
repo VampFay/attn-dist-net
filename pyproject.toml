@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.11,<3.14"
 license = "MIT"
 authors = [
-  {name = "Fayaz Saju"},
+  {name = "fay"},
   {name = "Aurora Sabu Rangan"},
   {name = "Alan Joseph"},
 ]

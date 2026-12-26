@@ -5,6 +5,7 @@ import {AppHeader} from './components/AppHeader';
 import {DashboardView} from './components/DashboardView';
 import {ProcessingView} from './components/ProcessingView';
 import {UploadView} from './components/UploadView';
+import {renderSafeImagePreview} from './preview';
 import type {AnalysisRequest, AnalysisResult, AppState, HealthStatus} from './types';
 
 export default function App() {
@@ -16,7 +17,6 @@ export default function App() {
   const [sourceUrl, setSourceUrl] = useState<string | null>(null);
   const [result, setResult] = useState<AnalysisResult | null>(null);
   const controllerRef = useRef<AbortController | null>(null);
-  const sourceUrlRef = useRef<string | null>(null);
 
   const refreshHealth = useCallback(async () => {
     try {
@@ -33,14 +33,11 @@ export default function App() {
 
   useEffect(() => () => {
     controllerRef.current?.abort();
-    if (sourceUrlRef.current) URL.revokeObjectURL(sourceUrlRef.current);
   }, []);
 
   const clearAnalysis = useCallback(() => {
     controllerRef.current?.abort();
     controllerRef.current = null;
-    if (sourceUrlRef.current) URL.revokeObjectURL(sourceUrlRef.current);
-    sourceUrlRef.current = null;
     setSourceUrl(null);
     setRequest(null);
     setResult(null);
@@ -50,13 +47,13 @@ export default function App() {
 
   const runAnalysis = useCallback(async (nextRequest: AnalysisRequest) => {
     controllerRef.current?.abort();
-    if (sourceUrlRef.current) URL.revokeObjectURL(sourceUrlRef.current);
 
-    const nextSourceUrl = URL.createObjectURL(nextRequest.file);
     const controller = new AbortController();
-    sourceUrlRef.current = nextSourceUrl;
     controllerRef.current = controller;
-    setSourceUrl(nextSourceUrl);
+    setSourceUrl(null);
+    void renderSafeImagePreview(nextRequest.file).then((url) => {
+      if (!controller.signal.aborted) setSourceUrl(url);
+    });
     setRequest({
       caseId: nextRequest.caseId,
       file: nextRequest.file,
@@ -81,8 +78,6 @@ export default function App() {
     } catch (error) {
       if (controller.signal.aborted) return;
       setAnalysisError(error instanceof Error ? error.message : 'Analysis failed');
-      if (sourceUrlRef.current) URL.revokeObjectURL(sourceUrlRef.current);
-      sourceUrlRef.current = null;
       setSourceUrl(null);
       setRequest(null);
       setAppState('idle');
@@ -106,7 +101,7 @@ export default function App() {
               onRefreshHealth={() => void refreshHealth()}
             />
           )}
-          {appState === 'processing' && request && sourceUrl && (
+          {appState === 'processing' && request && (
             <ProcessingView
               key="processing"
               caseId={request.caseId}
@@ -115,7 +110,7 @@ export default function App() {
               health={health}
             />
           )}
-          {appState === 'results' && request && sourceUrl && result && (
+          {appState === 'results' && request && result && (
             <DashboardView
               key="results"
               result={result}

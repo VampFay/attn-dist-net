@@ -10,7 +10,8 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from functools import lru_cache
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -88,10 +89,10 @@ def detect_apple_silicon(device: torch.device) -> AppleSiliconProfile:
     )
 
 
-def read_thermal_state() -> int:
-    """Read NSProcessInfo.processInfo().thermalState on macOS (0..3), or -1 if unavailable."""
+@lru_cache(maxsize=1)
+def _thermal_bindings() -> tuple[Any, Any, Any, Any, Any] | None:
     if platform.system() != "Darwin":
-        return -1
+        return None
     try:
         objc = ctypes.cdll.LoadLibrary("/usr/lib/libobjc.A.dylib")
         ctypes.cdll.LoadLibrary("/System/Library/Frameworks/Foundation.framework/Foundation")
@@ -99,21 +100,35 @@ def read_thermal_state() -> int:
         objc.objc_getClass.argtypes = [ctypes.c_char_p]
         objc.sel_registerName.restype = ctypes.c_void_p
         objc.sel_registerName.argtypes = [ctypes.c_char_p]
-        msg_ptr = objc.objc_msgSend
-        msg_ptr.restype = ctypes.c_void_p
-        msg_ptr.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-
-        process_info_cls = objc.objc_getClass(b"NSProcessInfo")
-        if not process_info_cls:
-            return -1
-        process_info = msg_ptr(process_info_cls, objc.sel_registerName(b"processInfo"))
-        if not process_info:
-            return -1
-
+        msg_ptr = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(
+            ("objc_msgSend", objc)
+        )
         msg_long = ctypes.CFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p)(
             ("objc_msgSend", objc)
         )
-        return int(msg_long(process_info, objc.sel_registerName(b"thermalState")))
+        process_info_cls = objc.objc_getClass(b"NSProcessInfo")
+        if not process_info_cls:
+            return None
+        sel_process_info = objc.sel_registerName(b"processInfo")
+        sel_thermal_state = objc.sel_registerName(b"thermalState")
+        return msg_ptr, msg_long, process_info_cls, sel_process_info, sel_thermal_state
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
+def read_thermal_state() -> int:
+    """Read NSProcessInfo.processInfo().thermalState on macOS (0..3), or -1 if unavailable."""
+    if platform.system() != "Darwin":
+        return -1
+    bindings = _thermal_bindings()
+    if bindings is None:
+        return -1
+    msg_ptr, msg_long, process_info_cls, sel_process_info, sel_thermal_state = bindings
+    try:
+        process_info = msg_ptr(process_info_cls, sel_process_info)
+        if not process_info:
+            return -1
+        return int(msg_long(process_info, sel_thermal_state))
     except (OSError, AttributeError, ValueError):
         return -1
 
@@ -198,8 +213,7 @@ def fold_batch_for_unified_memory(
     divisor = _largest_divisor_at_most(batch_size, micro_limit)
     if divisor >= 2:
         return divisor, grad_accum_steps * (batch_size // divisor)
-    multiplier = max(1, (batch_size + micro_limit - 1) // micro_limit)
-    return micro_limit, grad_accum_steps * multiplier
+    return batch_size, grad_accum_steps
 
 
 def configure_apple_silicon_runtime(

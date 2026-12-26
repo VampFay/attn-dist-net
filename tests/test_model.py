@@ -34,3 +34,22 @@ def test_sota_hover_unet_supports_resnet_and_convnext_skips() -> None:
         model.eval()
         with torch.inference_mode():
             assert model(image).deep_supervision == ()
+
+
+def test_hover_forward_skips_distance_head_but_preserves_state_dict() -> None:
+    model = SOTAAttnHoVerUNet(encoder_name="resnet18", encoder_weights=None, num_classes=5)
+    assert any(key.startswith("distance_head.") for key in model.state_dict())
+
+    def fail_if_called(_module, _inputs):
+        raise AssertionError("distance_head must not execute during HoVer forward pass")
+
+    handle = model.distance_head.register_forward_pre_hook(fail_if_called)
+    try:
+        model.eval()
+        with torch.inference_mode():
+            out = model(torch.randn(1, 3, 64, 64))
+    finally:
+        handle.remove()
+
+    assert out.distance.shape == (1, 1, 64, 64)
+    assert float(out.distance.abs().sum()) == 0.0

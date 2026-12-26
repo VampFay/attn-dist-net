@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import io
-import warnings
 from dataclasses import dataclass
 from typing import Literal
 
@@ -40,7 +39,8 @@ class DecodedImage:
 
 
 def decode_image(content: bytes, declared_type: str | None, max_pixels: int) -> DecodedImage:
-    expected_format = SUPPORTED_IMAGE_FORMATS.get(declared_type or "")
+    media_type = (declared_type or "").split(";", 1)[0].strip().lower()
+    expected_format = SUPPORTED_IMAGE_FORMATS.get(media_type)
     if expected_format is None:
         raise ImageInputError(
             "unsupported_media_type", "Upload a PNG, JPEG, or single-frame TIFF image."
@@ -49,28 +49,26 @@ def decode_image(content: bytes, declared_type: str | None, max_pixels: int) -> 
         raise ValueError("max_pixels must be positive")
 
     try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", Image.DecompressionBombWarning)
-            with Image.open(io.BytesIO(content)) as source:
-                actual_format = source.format
-                if actual_format != expected_format:
-                    raise ImageInputError(
-                        "format_mismatch",
-                        (
-                            f"Declared {expected_format} content does not contain "
-                            f"a {expected_format} image."
-                        ),
-                    )
-                width, height = source.size
-                if width < 1 or height < 1 or width * height > max_pixels:
-                    raise ImageInputError("pixel_limit", "Image exceeds the permitted pixel limit.")
-                if getattr(source, "n_frames", 1) != 1:
-                    raise ImageInputError(
-                        "multiple_frames",
-                        "Multi-frame and whole-slide TIFF files are not supported.",
-                    )
-                source.load()
-                pixels = np.asarray(source.convert("RGB"), dtype=np.uint8)
+        with Image.open(io.BytesIO(content)) as source:
+            actual_format = source.format
+            if actual_format != expected_format:
+                raise ImageInputError(
+                    "format_mismatch",
+                    (
+                        f"Declared {expected_format} content does not contain "
+                        f"a {expected_format} image."
+                    ),
+                )
+            width, height = source.size
+            if width < 1 or height < 1 or width * height > max_pixels:
+                raise ImageInputError("pixel_limit", "Image exceeds the permitted pixel limit.")
+            if getattr(source, "n_frames", 1) != 1:
+                raise ImageInputError(
+                    "multiple_frames",
+                    "Multi-frame and whole-slide TIFF files are not supported.",
+                )
+            source.load()
+            pixels = np.asarray(source.convert("RGB"), dtype=np.uint8)
     except ImageInputError:
         raise
     except (Image.DecompressionBombError, Image.DecompressionBombWarning) as error:

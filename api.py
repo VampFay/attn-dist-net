@@ -7,7 +7,6 @@ import secrets
 import time
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
-from functools import lru_cache
 from pathlib import Path
 from threading import Lock
 from typing import Annotated
@@ -57,6 +56,7 @@ MAX_MULTIPART_OVERHEAD_BYTES = read_integer_setting(
     "ATTNDIST_MAX_MULTIPART_OVERHEAD_BYTES", 256 * 1024, 0
 )
 CHECKPOINT_CANDIDATES = (
+    Path("outputs_v3_hover/checkpoints/best_pq.pt"),
     Path("outputs_v2/checkpoints/best_iou_calibrated.pt"),
     Path("outputs_v2/checkpoints/best_iou.pt"),
     Path("outputs_v2/checkpoints/best_model.pth"),
@@ -82,7 +82,6 @@ def clear_runtime_caches() -> None:
         _CHECKPOINT_ERROR_CACHE.clear()
     with _AUDIT_CACHE_LOCK:
         _VERIFIED_AUDIT_DIRS.clear()
-    load_engine.cache_clear()
 
 
 def maximum_request_bytes() -> int:
@@ -124,6 +123,20 @@ class SecurityHeadersMiddleware:
                 headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
                 if path.startswith("/api/"):
                     headers["Cache-Control"] = "no-store"
+                    headers["Content-Security-Policy"] = (
+                        "default-src 'none'; frame-ancestors 'none'"
+                    )
+                elif path != "/docs":
+                    headers["Content-Security-Policy"] = (
+                        "default-src 'self'; script-src 'self'; "
+                        "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+                        "font-src 'self'; connect-src 'self'; object-src 'none'; "
+                        "base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
+                    )
+                if scope.get("scheme") == "https":
+                    headers["Strict-Transport-Security"] = (
+                        "max-age=31536000; includeSubDomains"
+                    )
             await send(message)
 
         try:
@@ -147,7 +160,6 @@ def checkpoint_path() -> Path | None:
     return next((path for path in CHECKPOINT_CANDIDATES if path.is_file()), None)
 
 
-@lru_cache(maxsize=2)
 def load_engine(path: str, digest: str) -> AttnDistInference:
     content, verified_digest = read_verified_checkpoint(Path(path), digest)
     if verified_digest != digest:
@@ -419,7 +431,7 @@ def analyze(
     actor = controlled_actor(request, config)
     if config.audit_dir is not None:
         try:
-            AuditStore(config.audit_dir).ensure_ready()
+            _verify_audit_store_once(config.audit_dir)
         except (OSError, RuntimeError) as error:
             raise HTTPException(
                 status_code=503, detail="Controlled audit storage is unavailable or invalid."
@@ -469,7 +481,7 @@ def analyze(
 
 
 def web_app(path: str) -> FileResponse:
-    if path.startswith("api/") or path in {"docs", "openapi.json"}:
+    if path == "api" or path.startswith("api/") or path in {"docs", "openapi.json"}:
         raise HTTPException(status_code=404, detail="API route not found.")
     index = WEB_DIST / "index.html"
     if not index.is_file():

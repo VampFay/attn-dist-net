@@ -155,3 +155,86 @@ def test_real_hover_trainer_fit_ema_pq_and_resume(tmp_path: Path) -> None:
     out = engine.predict_full(images[4])
     assert out["hv_map"].shape == (2, 64, 64)
     assert out["type_map"].shape == (64, 64)
+
+
+def test_trainer_ema_validation_restores_raw_weights_and_dedupes_csv(tmp_path: Path) -> None:
+    import csv
+    import random
+
+    from src.models.attn_dist_unet import ModelOutput
+    from src.training.trainer import EpochResult
+
+    class _DummyModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.bias = torch.nn.Parameter(torch.tensor(0.0))
+
+        def forward(self, image: torch.Tensor) -> ModelOutput:
+            logits = torch.full(
+                (image.shape[0], 1, image.shape[2], image.shape[3]),
+                float(self.bias.detach().item()),
+                device=image.device,
+            )
+            return ModelOutput(mask_logits=logits, distance=torch.zeros_like(logits))
+
+    trainer = Trainer.__new__(Trainer)
+    trainer.model = _DummyModel()
+    trainer.ema_state = {"bias": torch.tensor(5.0)}
+    with trainer._using_ema_weights():
+        assert trainer.model.bias.item() == pytest.approx(5.0)
+    assert trainer.model.bias.item() == pytest.approx(0.0)
+
+    # Verify _record deduplicates repeated epoch rows
+    trainer.config = SimpleNamespace(log_dir=tmp_path)
+    trainer.optimizer = SimpleNamespace(param_groups=[{"lr": 1e-4}])
+    trainer.writer = Mock()
+    trainer._last_pq = None
+    first = EpochResult(loss=1.0, pq=0.5)
+    second = EpochResult(loss=0.8, pq=0.6)
+    trainer._record(0, first, first)
+    trainer._record(0, second, second)
+    trainer._record(1, second, EpochResult(loss=0.7, pq=None))
+    with (tmp_path / "metrics.csv").open(newline="", encoding="utf-8") as stream:
+        rows = list(csv.DictReader(stream))
+    assert [row["epoch"] for row in rows] == ["1", "2"]
+    assert float(rows[0]["validation_pq"]) == pytest.approx(0.6)
+    assert float(rows[1]["validation_pq"]) == pytest.approx(0.6)
+
+    # Verify python_rng_state is restored in resume()
+    random.seed(12345)
+    saved_py_state = repr(random.getstate())
+    expected_next = random.random()
+    random.seed(99999)
+    numpy_rng_state = np.random.get_state()
+    ckpt_path = tmp_path / "resume_rng.pt"
+    torch.save(
+        {
+            "format_version": 3,
+            "artifact_type": "attn-dist-training",
+            "epoch": 0,
+            "model_state_dict": {},
+            "optimizer_state_dict": {},
+            "scheduler_state_dict": {},
+            "scaler_state_dict": {},
+            "best_iou": 0.1,
+            "stale_epochs": 0,
+            "torch_rng_state": torch.get_rng_state(),
+            "numpy_rng_state": {
+                "bit_generator": numpy_rng_state[0],
+                "state": torch.from_numpy(numpy_rng_state[1].copy()),
+                "position": numpy_rng_state[2],
+                "has_gauss": numpy_rng_state[3],
+                "cached_gaussian": numpy_rng_state[4],
+            },
+            "python_rng_state": saved_py_state,
+        },
+        ckpt_path,
+    )
+    resumer = Trainer.__new__(Trainer)
+    resumer.config = SimpleNamespace(device=torch.device("cpu"))
+    resumer.model = Mock()
+    resumer.optimizer = Mock()
+    resumer.scheduler = Mock()
+    resumer.scaler = Mock()
+    resumer.resume(ckpt_path)
+    assert random.random() == pytest.approx(expected_next)

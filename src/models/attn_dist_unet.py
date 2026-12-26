@@ -224,9 +224,10 @@ class SOTAAttnHoVerUNet(nn.Module):
             if self.training
             else ()
         )
+        mask_logits = self.mask_head(d1)
         return ModelOutput(
-            mask_logits=self.mask_head(d1),
-            distance=self.distance_head(d1),
+            mask_logits=mask_logits,
+            distance=mask_logits.detach().new_zeros(mask_logits.shape),
             deep_supervision=auxiliary,
             hv_map=torch.tanh(self.hv_head(d1)),
             type_logits=self.type_head(d1),

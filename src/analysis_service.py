@@ -174,7 +174,57 @@ def perform_analysis(
         pdf_content,
     )
     foreground_score = (np.clip(result["mask"], 0, 1) * 255).astype(np.uint8)
-    return {
+    images_payload: dict[str, str | None] = {
+        "overlay": encode_png(artifacts.overlay),
+        "foreground_score": encode_png(foreground_score),
+        "instances": encode_png(color_map(result["instances"], cv2.COLORMAP_TURBO)),
+        "distance": encode_png(color_map(result["dist_map"], cv2.COLORMAP_TURBO)),
+        "tta_disagreement": (
+            encode_png(color_map(result["tta_disagreement"], cv2.COLORMAP_MAGMA))
+            if use_tta
+            else None
+        ),
+    }
+    hover_payload: dict[str, object] = {}
+    if "hv_map" in result:
+        hv_map = np.asarray(result["hv_map"], dtype=np.float32)
+        if hv_map.ndim == 3 and hv_map.shape[0] == 2:
+            hv_rgb = np.zeros((hv_map.shape[1], hv_map.shape[2], 3), dtype=np.uint8)
+            hv_rgb[..., 0] = np.clip((hv_map[0] + 1.0) * 127.5, 0, 255).astype(np.uint8)
+            hv_rgb[..., 1] = np.clip((hv_map[1] + 1.0) * 127.5, 0, 255).astype(np.uint8)
+            hv_mag = np.clip(np.hypot(hv_map[0], hv_map[1]) / np.sqrt(2.0), 0.0, 1.0)
+            hv_rgb[..., 2] = (hv_mag * 255.0).astype(np.uint8)
+            images_payload["hv_map"] = encode_png(hv_rgb)
+            hover_payload["hv_range"] = {
+                "horizontal": [float(hv_map[0].min()), float(hv_map[0].max())],
+                "vertical": [float(hv_map[1].min()), float(hv_map[1].max())],
+            }
+    if "type_map" in result:
+        type_map = np.asarray(result["type_map"], dtype=np.int32)
+        colored_types = color_map(type_map, cv2.COLORMAP_TURBO)
+        colored_types[type_map == 0] = 0
+        images_payload["type_map"] = encode_png(colored_types)
+        instances_arr = np.asarray(result["instances"])
+        type_counts: dict[str, int] = {}
+        fg = instances_arr > 0
+        if np.any(fg):
+            inst_ids, first_idx = np.unique(instances_arr[fg], return_index=True)
+            del inst_ids
+            fg_types = type_map[fg][first_idx]
+            classes, counts = np.unique(fg_types[fg_types > 0], return_counts=True)
+            type_counts = {str(int(c)): int(n) for c, n in zip(classes, counts, strict=True)}
+        hover_payload["type_counts"] = type_counts
+    if "type_probs" in result:
+        type_probs = np.asarray(result["type_probs"], dtype=np.float32)
+        if type_probs.ndim == 3 and type_probs.shape[0] >= 2:
+            images_payload["type_confidence"] = encode_png(
+                (np.clip(type_probs[1:].max(axis=0), 0.0, 1.0) * 255.0).astype(np.uint8)
+            )
+            hover_payload["mean_type_probs"] = [
+                float(channel.mean()) for channel in type_probs
+            ]
+
+    response: dict[str, object] = {
         "analysis_id": analysis_id,
         "provenance": provenance.as_dict(),
         "audit_receipt": audit_receipt,
@@ -187,17 +237,7 @@ def perform_analysis(
                 float(result["tta_disagreement"].mean()) if use_tta else None
             ),
         },
-        "images": {
-            "overlay": encode_png(artifacts.overlay),
-            "foreground_score": encode_png(foreground_score),
-            "instances": encode_png(color_map(result["instances"], cv2.COLORMAP_TURBO)),
-            "distance": encode_png(color_map(result["dist_map"], cv2.COLORMAP_TURBO)),
-            "tta_disagreement": (
-                encode_png(color_map(result["tta_disagreement"], cv2.COLORMAP_MAGMA))
-                if use_tta
-                else None
-            ),
-        },
+        "images": images_payload,
         "measurements": artifacts.measurements,
         "downloads": {
             "csv": base64.b64encode(csv_content).decode("ascii"),
@@ -206,3 +246,6 @@ def perform_analysis(
             "provenance_json": base64.b64encode(provenance.to_json()).decode("ascii"),
         },
     }
+    if hover_payload:
+        response["hover"] = hover_payload
+    return response

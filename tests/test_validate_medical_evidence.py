@@ -15,6 +15,7 @@ from scripts.validate_medical_evidence import (
     validate_execution_workstreams,
     validate_model_validation_controls,
     validate_record_templates,
+    validate_release_manifest,
     verify_clinical_release_evidence,
 )
 
@@ -273,3 +274,12 @@ def test_daily_safety_template_rejects_missing_control(tmp_path: Path) -> None:
     checklist.write_text("\n".join(rows[:-1]) + "\n", encoding="utf-8")
     with pytest.raises(MedicalEvidenceError, match="Daily-safety control set"):
         validate_record_templates(tmp_path)
+
+
+def test_release_manifest_rejects_invalid_disposition(tmp_path: Path) -> None:
+    manifest = json.loads((ROOT / "docs/medical-device/RELEASE_READINESS.json").read_text())
+    manifest["disposition"] = "unknown_status"
+    path = tmp_path / "RELEASE_READINESS.json"
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(MedicalEvidenceError, match="invalid disposition"):
+        validate_release_manifest(ROOT, path)

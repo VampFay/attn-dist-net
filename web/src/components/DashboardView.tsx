@@ -24,7 +24,7 @@ import {cn} from '../utils';
 
 interface DashboardViewProps {
   result: AnalysisResult;
-  sourceUrl: string;
+  sourceUrl: string | null;
   caseId: string;
   fileName: string;
   health: HealthStatus | null;
@@ -262,21 +262,28 @@ export function DashboardView({result, sourceUrl, caseId, fileName, health, onRe
           </div>
 
           <div className="absolute inset-0 flex items-center justify-center overflow-hidden bg-[#0b0a0d]">
-            <img
-              className="h-full w-full object-contain transition-transform duration-200"
-              style={{transform: `scale(${zoom}) rotate(${rotation}deg)`}}
-              src={viewSource}
-              alt={`${activeView} analysis view`}
-              onLoad={(event) => setDimensions(`${event.currentTarget.naturalWidth} x ${event.currentTarget.naturalHeight} px`)}
-              onError={() => setDimensions('')}
-            />
+            {viewSource ? (
+              <img
+                className="h-full w-full object-contain transition-transform duration-200"
+                style={{transform: `scale(${zoom}) rotate(${rotation}deg)`}}
+                src={viewSource}
+                alt={`${activeView} analysis view`}
+                onLoad={(event) => setDimensions(`${event.currentTarget.naturalWidth} x ${event.currentTarget.naturalHeight} px`)}
+                onError={() => setDimensions('')}
+              />
+            ) : (
+              <div className="flex flex-col items-center gap-2 text-zinc-500">
+                <FileImage className="h-8 w-8" />
+                <span className="font-mono text-[10px] uppercase">Source preview unavailable in this browser</span>
+              </div>
+            )}
           </div>
 
           <div className="absolute bottom-4 left-4 z-20 flex items-center gap-3 rounded-md border border-white/10 bg-[#121317]/95 px-3 py-2 font-mono text-[9px] font-bold uppercase text-zinc-400"><span>Zoom {Math.round(zoom * 100)}%</span>{dimensions && <><span className="h-3 w-px bg-white/20" /><span>{dimensions}</span></>}</div>
 
           <div className="absolute bottom-5 right-4 z-20 hidden overflow-hidden rounded-md border border-white/10 bg-[#121317]/95 shadow-xl sm:block">
             <div className="flex items-center justify-between border-b border-white/10 px-3 py-2 text-[9px] font-bold uppercase text-zinc-400"><span>Source reference</span><ImageIcon className="h-3 w-3" /></div>
-            <div className="h-28 w-44 bg-black p-2"><img className="h-full w-full object-contain opacity-70" src={sourceUrl} alt="Source image reference" /></div>
+            <div className="h-28 w-44 bg-black p-2">{sourceUrl ? <img className="h-full w-full object-contain opacity-70" src={sourceUrl} alt="Source image reference" /> : <div className="flex h-full w-full items-center justify-center font-mono text-[9px] uppercase text-zinc-600">No preview</div>}</div>
           </div>
         </main>
 

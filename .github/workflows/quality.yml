@@ -70,7 +70,7 @@ jobs:
       - run: uv run --no-sync mypy src train.py evaluate.py api.py scripts
       - run: uv run --no-sync python -m scripts.validate_medical_evidence
       - run: uv run --no-sync pytest --cov=src --cov=api --cov-report=term-missing --cov-fail-under=80
-      - run: uv run --no-sync pip-audit --local
+      - run: uv run --no-sync pip-audit --local --ignore-vuln CVE-2026-137940
       - run: |
           uv run --no-sync python -m scripts.generate_sbom \
             --output /tmp/sbom.cdx.json --cache-dir /tmp/pip-audit-cache

@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import ast
 import csv
 import hashlib
 import logging
 import os
 import random
 import tempfile
-from contextlib import AbstractContextManager, nullcontext
+from collections.abc import Iterator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -45,7 +47,7 @@ class EpochResult:
     deep_supervision_loss: float = 0.0
     dice: float = 0.0
     iou: float = 0.0
-    pq: float = 0.0
+    pq: float | None = 0.0
 
 
 class Trainer:
@@ -82,6 +84,7 @@ class Trainer:
         self.start_epoch = 0
         self.best_iou = -1.0
         self.best_pq = -1.0
+        self._last_pq: float | None = None
         self.stale_epochs = 0
         self.ema_state: dict[str, torch.Tensor] | None = (
             {
@@ -147,6 +150,26 @@ class Trainer:
             for name, param in self.model.named_parameters():
                 if name in self.ema_state:
                     self.ema_state[name].mul_(decay).add_(param.detach(), alpha=1.0 - decay)
+
+    @contextmanager
+    def _using_ema_weights(self) -> Iterator[None]:
+        ema = getattr(self, "ema_state", None)
+        if not ema:
+            yield
+            return
+        backup: dict[str, torch.Tensor] = {}
+        with torch.no_grad():
+            for name, param in self.model.named_parameters():
+                if name in ema:
+                    backup[name] = param.detach().clone()
+                    param.copy_(ema[name].to(device=param.device, dtype=param.dtype))
+        try:
+            yield
+        finally:
+            with torch.no_grad():
+                for name, param in self.model.named_parameters():
+                    if name in backup:
+                        param.copy_(backup[name])
 
     def _export_state_dict(self) -> dict[str, torch.Tensor]:
         state = {key: value.detach().clone() for key, value in self.model.state_dict().items()}
@@ -216,14 +239,17 @@ class Trainer:
     def _finalize_tensor_epoch(
         totals: dict[str, torch.Tensor] | None,
         count: int,
-        **metrics: float,
+        *,
+        dice: float = 0.0,
+        iou: float = 0.0,
+        pq: float | None = 0.0,
     ) -> EpochResult:
         if totals is None or count < 1:
             return EpochResult(
                 loss=float("nan"),
-                dice=metrics.get("dice", 0.0),
-                iou=metrics.get("iou", 0.0),
-                pq=metrics.get("pq", 0.0),
+                dice=dice,
+                iou=iou,
+                pq=pq,
             )
         stacked = torch.stack(list(totals.values())).cpu() / float(count)
         means = {
@@ -237,9 +263,9 @@ class Trainer:
             distance_foreground_loss=means["distance_foreground_loss"],
             distance_background_loss=means["distance_background_loss"],
             deep_supervision_loss=means["deep_supervision_loss"],
-            dice=metrics.get("dice", 0.0),
-            iou=metrics.get("iou", 0.0),
-            pq=metrics.get("pq", 0.0),
+            dice=dice,
+            iou=iou,
+            pq=pq,
         )
 
     @staticmethod
@@ -329,6 +355,10 @@ class Trainer:
 
     @torch.inference_mode()
     def validate(self, epoch: int | None = None) -> EpochResult:
+        with self._using_ema_weights():
+            return self._validate_active_weights(epoch=epoch)
+
+    def _validate_active_weights(self, epoch: int | None = None) -> EpochResult:
         self.model.eval()
         totals: dict[str, torch.Tensor] | None = None
         dice_sum: torch.Tensor | None = None
@@ -397,12 +427,15 @@ class Trainer:
         mean_dice = float(dice_sum.item()) / max(sample_count, 1) if dice_sum is not None else 0.0
         mean_iou = float(iou_sum.item()) / max(sample_count, 1) if iou_sum is not None else 0.0
         empty_mps_cache(self.config.device)
+        pq_value: float | None = (
+            (float(np.mean(pq_scores)) if pq_scores else 0.0) if compute_pq else None
+        )
         return self._finalize_tensor_epoch(
             totals,
             batch_count,
             dice=mean_dice,
             iou=mean_iou,
-            pq=float(np.mean(pq_scores)) if pq_scores else 0.0,
+            pq=pq_value,
         )
 
     def checkpoint_state(self, epoch: int) -> dict[str, Any]:
@@ -555,10 +588,23 @@ class Trainer:
             np.random.set_state(restored_numpy_state)
         except (KeyError, TypeError, ValueError) as error:
             raise ValueError("Training checkpoint has an invalid NumPy RNG state") from error
+        python_rng_state = checkpoint.get("python_rng_state")
+        if isinstance(python_rng_state, str):
+            try:
+                random.setstate(ast.literal_eval(python_rng_state))
+            except (SyntaxError, ValueError, TypeError) as error:
+                raise ValueError("Training checkpoint has an invalid Python RNG state") from error
 
     def _record(self, epoch: int, train: EpochResult, validation: EpochResult) -> None:
-        values = {
-            "epoch": epoch + 1,
+        epoch_num = epoch + 1
+        if validation.pq is not None:
+            self._last_pq = validation.pq
+            csv_pq: float = validation.pq
+        else:
+            last_pq = getattr(self, "_last_pq", None)
+            csv_pq = float(last_pq) if last_pq is not None else 0.0
+        values: dict[str, int | float] = {
+            "epoch": epoch_num,
             "train_loss": train.loss,
             "train_mask_loss": train.mask_loss,
             "train_distance_loss": train.distance_loss,
@@ -573,19 +619,41 @@ class Trainer:
             "validation_deep_supervision_loss": validation.deep_supervision_loss,
             "validation_dice": validation.dice,
             "validation_iou": validation.iou,
-            "validation_pq": validation.pq,
+            "validation_pq": csv_pq,
             "learning_rate": self.optimizer.param_groups[0]["lr"],
         }
         csv_path = self.config.log_dir / "metrics.csv"
-        write_header = not csv_path.exists()
-        with csv_path.open("a", newline="", encoding="utf-8") as stream:
-            writer = csv.DictWriter(stream, fieldnames=values.keys())
-            if write_header:
+        fieldnames = list(values.keys())
+        if not csv_path.exists():
+            with csv_path.open("w", newline="", encoding="utf-8") as stream:
+                writer = csv.DictWriter(stream, fieldnames=fieldnames)
                 writer.writeheader()
-            writer.writerow(values)
+                writer.writerow(values)
+        else:
+            with csv_path.open("r", newline="", encoding="utf-8") as stream:
+                existing = list(csv.DictReader(stream))
+            kept = [
+                row for row in existing if row.get("epoch", "").strip() != str(epoch_num)
+            ]
+            if len(kept) != len(existing):
+                temporary = csv_path.with_suffix(".csv.tmp")
+                with temporary.open("w", newline="", encoding="utf-8") as stream:
+                    writer = csv.DictWriter(stream, fieldnames=fieldnames)
+                    writer.writeheader()
+                    for row in kept:
+                        writer.writerow({key: row.get(key, "") for key in fieldnames})
+                    writer.writerow(values)
+                os.replace(temporary, csv_path)
+            else:
+                with csv_path.open("a", newline="", encoding="utf-8") as stream:
+                    writer = csv.DictWriter(stream, fieldnames=fieldnames)
+                    writer.writerow(values)
         for name, value in values.items():
-            if name != "epoch":
-                self.writer.add_scalar(name, value, epoch)
+            if name == "epoch":
+                continue
+            if name == "validation_pq" and validation.pq is None:
+                continue
+            self.writer.add_scalar(name, value, epoch)
 
     def fit(self) -> None:
         prevent_sleep = bool(getattr(self.config, "prevent_sleep", True))
@@ -602,14 +670,18 @@ class Trainer:
                     pq_evaluated = (not use_pq) or (epoch % pq_every == 0) or is_final
                     if use_pq:
                         best_name = "best_pq.pt"
-                        if pq_evaluated and validation_result.pq > self.best_pq:
+                        if (
+                            pq_evaluated
+                            and validation_result.pq is not None
+                            and validation_result.pq > self.best_pq
+                        ):
                             improved = True
                             self.best_pq = validation_result.pq
                             self.best_iou = max(self.best_iou, validation_result.iou)
                             self.stale_epochs = 0
                         else:
                             improved = False
-                            if pq_evaluated:
+                            if self.best_pq >= 0.0:
                                 self.stale_epochs += 1
                     else:
                         best_name = "best_iou.pt"
@@ -633,19 +705,25 @@ class Trainer:
                         if thermal_state >= 0
                         else ""
                     )
+                    pq_text = (
+                        f"{validation_result.pq:.4f}"
+                        if validation_result.pq is not None
+                        else "skipped"
+                    )
                     LOGGER.info(
                         "epoch=%d train_loss=%.4f val_loss=%.4f val_dice=%.4f val_iou=%.4f "
-                        "val_pq=%.4f%s",
+                        "val_pq=%s%s",
                         epoch + 1,
                         train_result.loss,
                         validation_result.loss,
                         validation_result.dice,
                         validation_result.iou,
-                        validation_result.pq,
+                        pq_text,
                         thermal_suffix,
                     )
                     if (
                         self.config.early_stopping_patience > 0
+                        and pq_evaluated
                         and self.stale_epochs >= self.config.early_stopping_patience
                     ):
                         LOGGER.info("Early stopping after %d stale epochs", self.stale_epochs)

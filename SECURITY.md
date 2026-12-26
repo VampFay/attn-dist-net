@@ -30,7 +30,7 @@ The repository enforces automated security checks in [`.github/workflows/quality
 - **Dependency Auditing:**
   - `pip-audit --local` and strict hash-locked OSV audits (`scripts/generate_sbom.py` against `requirements.lock` via `./setup.sh sbom`) check Python dependencies.
   - `npm audit --prefix web --audit-level=high` checks frontend dependencies.
-  - Weekly [Dependabot](.github/dependabot.yml) checks cover `pip` (`/`), `npm` (`/web`), and `github-actions` (`/`).
+  - Hash-locked dependencies (`uv.lock`, `requirements.lock`, `web/package-lock.json`) are verified on every push and pull request via `pip-audit`, OSV SBOM checks, Trivy, and `npm audit`.
 - **Container and Repository Scanning:** SHA-pinned Trivy (`aquasecurity/trivy-action`, v0.36.0) gates CI on `CRITICAL` and `HIGH` container OS/library vulnerabilities (`ignore-unfixed: false`) and scans the repository filesystem for misconfigurations and secrets.
 - **CycloneDX SBOM Generation:** Both the locked Python runtime (`./setup.sh sbom`, producing a CycloneDX JSON document and SHA-256 `.receipt.json` bound to `requirements.lock`) and the built container image (`container-sbom.cdx.json` retained in CI) produce CycloneDX SBOMs.
 - **Distroless `65532:65532` Container:** [`Dockerfile`](Dockerfile) builds on a digest-pinned Wolfi base with exact Python 3.12 package pins, installs CPU-only Python packages via `--require-hashes`, removes `wolfi-base`, `apk-tools`, `/bin/sh`, and `/bin/busybox`, runs as numeric non-root `USER 65532:65532`, and is tested under `--read-only`.

@@ -492,3 +492,61 @@ def test_controlled_mode_rejects_pre_auth_without_reading_body(
     )
     assert invalid_actor.status_code == 400
     assert read_count == 0
+
+
+def test_security_headers_csp_hsts_and_exact_api_route_blocked() -> None:
+    http_response = request("GET", "/api/live")
+    assert http_response.headers["content-security-policy"] == (
+        "default-src 'none'; frame-ancestors 'none'"
+    )
+    assert "strict-transport-security" not in http_response.headers
+
+    async def send_https() -> httpx.Response:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="https://test") as client:
+            return await client.get("/api/live")
+
+    https_response = anyio.run(send_https)
+    assert https_response.headers["strict-transport-security"] == (
+        "max-age=31536000; includeSubDomains"
+    )
+
+    api_root = request("GET", "/api")
+    assert api_root.status_code == 404
+    assert Path("outputs_v3_hover/checkpoints/best_pq.pt") in api.CHECKPOINT_CANDIDATES
+
+
+def test_analysis_preserves_hover_outputs_when_present(monkeypatch) -> None:
+    class HoverFakeEngine(FakeEngine):
+        def predict_full(self, image: np.ndarray, **kwargs: object) -> dict[str, np.ndarray]:
+            base = super().predict_full(image, **kwargs)
+            height, width = image.shape[:2]
+            hv_map = np.zeros((2, height, width), dtype=np.float32)
+            hv_map[0, 2:6, 2:6] = 0.5
+            type_map = np.zeros((height, width), dtype=np.uint8)
+            type_map[2:6, 2:6] = 2
+            type_probs = np.zeros((6, height, width), dtype=np.float32)
+            type_probs[0] = 1.0
+            type_probs[0, 2:6, 2:6] = 0.0
+            type_probs[2, 2:6, 2:6] = 1.0
+            return {**base, "hv_map": hv_map, "type_map": type_map, "type_probs": type_probs}
+
+    monkeypatch.setattr(
+        api,
+        "active_engine",
+        lambda config=None: (Path("hover.pt"), "c" * 64, HoverFakeEngine()),
+    )
+    response = request(
+        "POST",
+        "/api/analyze",
+        data={"analysis_id": "HOVER-TEST"},
+        files={"file": ("sample.png", png_image(), "image/png")},
+    )
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["images"]["hv_map"]
+    assert payload["images"]["type_map"]
+    assert payload["images"]["type_confidence"]
+    assert payload["hover"]["type_counts"] == {"2": 1}
+    assert len(payload["hover"]["mean_type_probs"]) == 6
+    assert payload["hover"]["hv_range"]["horizontal"] == [0.0, 0.5]

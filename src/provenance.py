@@ -15,10 +15,21 @@ from uuid import uuid4
 
 from src.runtime import OperatingMode, sha256_bytes
 
-AUDIT_LOCK = Lock()
+_AUDIT_LOCKS_GUARD = Lock()
+_AUDIT_LOCKS: dict[str, Lock] = {}
 AUDIT_SCHEMA_VERSION = 1
 AUDIT_HEAD_NAME = ".chain-head"
 AUDIT_PROCESS_LOCK_NAME = ".audit.lock"
+
+
+def _directory_lock(directory: Path) -> Lock:
+    key = str(directory.resolve())
+    with _AUDIT_LOCKS_GUARD:
+        lock = _AUDIT_LOCKS.get(key)
+        if lock is None:
+            lock = Lock()
+            _AUDIT_LOCKS[key] = lock
+        return lock
 
 
 def software_version() -> str:
@@ -218,7 +229,7 @@ class AuditStore:
             os.close(descriptor)
 
     def ensure_ready(self) -> str | None:
-        with AUDIT_LOCK, self._process_lock():
+        with _directory_lock(self.directory), self._process_lock():
             _, chain_head = self._verify_chain_unlocked()
             self._probe_writable()
             return chain_head
@@ -243,12 +254,12 @@ class AuditStore:
         self._fsync_directory()
 
     def verify_chain(self) -> str | None:
-        with AUDIT_LOCK, self._process_lock():
+        with _directory_lock(self.directory), self._process_lock():
             _, digest = self._verify_chain_unlocked()
             return digest
 
     def append(self, event: dict[str, Any]) -> AuditReceipt:
-        with AUDIT_LOCK, self._process_lock():
+        with _directory_lock(self.directory), self._process_lock():
             sequence, previous = self._verify_chain_unlocked()
             next_sequence = sequence + 1
             payload = {

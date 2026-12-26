@@ -14,8 +14,9 @@ import {
   SlidersHorizontal,
   X,
 } from 'lucide-react';
-import {useEffect, useMemo, useRef, useState, type CSSProperties} from 'react';
+import {useEffect, useRef, useState, type CSSProperties} from 'react';
 import {ACTOR_ID_PATTERN, ANALYSIS_ID_PATTERN} from '../api';
+import {renderSafeImagePreview} from '../preview';
 import type {AnalysisOptions, AnalysisRequest, HealthStatus} from '../types';
 import {cn} from '../utils';
 
@@ -77,11 +78,11 @@ export function UploadView({health, healthError, analysisError, onAnalyze, onRef
   const [touched, setTouched] = useState({token: false, actorId: false});
   const [options, setOptions] = useState(DEFAULT_OPTIONS);
   const [file, setFile] = useState<File | null>(null);
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [fileError, setFileError] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const appliedPostprocessing = useRef<string | null>(null);
-  const previewUrl = useMemo(() => file ? URL.createObjectURL(file) : null, [file]);
 
   const isControlled = health?.operating_mode === 'controlled';
   const trimmedCaseId = caseId.trim();
@@ -106,9 +107,20 @@ export function UploadView({health, healthError, analysisError, onAnalyze, onRef
         ? 'Start with a letter or digit; only letters, digits, ., _, @, :, and - are allowed (1–128 chars).'
         : null;
 
-  useEffect(() => () => {
-    if (previewUrl) URL.revokeObjectURL(previewUrl);
-  }, [previewUrl]);
+  useEffect(() => {
+    if (!file) {
+      setPreviewUrl(null);
+      return;
+    }
+    let cancelled = false;
+    setPreviewUrl(null);
+    void renderSafeImagePreview(file).then((url) => {
+      if (!cancelled) setPreviewUrl(url);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [file]);
 
   useEffect(() => {
     if (!health?.ready || !health.postprocessing) return;
@@ -292,10 +304,18 @@ export function UploadView({health, healthError, analysisError, onAnalyze, onRef
         >
           <input ref={inputRef} className="hidden" type="file" accept="image/png,image/jpeg,image/tiff" onChange={(event) => selectFile(event.target.files?.[0])} />
           <div className="flex w-full max-w-lg flex-col items-center">
-            {file && previewUrl ? (
+            {file ? (
               <div className="mb-6 w-full max-w-[360px]">
                 <div className="relative aspect-square overflow-hidden rounded-lg border border-white/15 bg-black/50">
-                  <img className="h-full w-full object-contain" src={previewUrl} alt="Selected specimen preview" />
+                  {previewUrl ? (
+                    <img className="h-full w-full object-contain" src={previewUrl} alt="Selected specimen preview" />
+                  ) : (
+                    <div className="flex h-full w-full flex-col items-center justify-center gap-2 p-6 text-center text-zinc-400">
+                      <FileImage className="h-10 w-10 text-blue-400/70" />
+                      <span className="font-mono text-[11px] uppercase">Preview unavailable</span>
+                      <span className="text-[10px] text-zinc-500">File is ready for server-side validation and analysis.</span>
+                    </div>
+                  )}
                   <button className="absolute right-3 top-3 grid h-9 w-9 place-items-center rounded-full border border-white/10 bg-black/80 text-white hover:bg-black" type="button" title="Remove image" aria-label="Remove image" onClick={() => setFile(null)}><X className="h-4 w-4" /></button>
                 </div>
                 <div className="mt-3 flex min-w-0 items-center gap-3 rounded-md border border-white/10 bg-black/30 p-3">

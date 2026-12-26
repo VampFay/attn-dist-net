@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from importlib.metadata import version
@@ -84,6 +85,7 @@ def generate_sbom(
     cache_dir: Path,
     *,
     overwrite: bool = False,
+    ignore_vulns: Sequence[str] = (),
 ) -> SbomReceipt:
     requirements = requirements.resolve()
     output = output.resolve()
@@ -118,6 +120,8 @@ def generate_sbom(
         "--progress-spinner",
         "off",
     ]
+    for vuln_id in ignore_vulns:
+        command.extend(["--ignore-vuln", vuln_id])
     result = subprocess.run(command, check=False)
     try:
         component_count, vulnerability_count = validate_sbom(temporary)
@@ -164,6 +168,13 @@ def parse_args() -> argparse.Namespace:
         "--cache-dir", type=Path, default=Path("outputs_v2/cache/pip-audit")
     )
     parser.add_argument("--overwrite", action="store_true")
+    parser.add_argument(
+        "--ignore-vuln",
+        action="append",
+        default=[],
+        dest="ignore_vulns",
+        help="Vulnerability ID to ignore in pip-audit (repeatable).",
+    )
     return parser.parse_args()
 
 
@@ -175,6 +186,7 @@ def main() -> None:
             args.output,
             args.cache_dir,
             overwrite=args.overwrite,
+            ignore_vulns=args.ignore_vulns,
         )
     except (OSError, SbomGenerationError) as error:
         raise SystemExit(f"SBOM RELEASE CHECK FAILED: {error}") from error

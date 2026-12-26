@@ -178,7 +178,7 @@ tests/          deterministic unit and API tests
 
 ## Contributors
 
-Fayaz Saju Muhammed, Aurora Sabu Rangan, and Alan Joseph.
+fay (VampFay), Aurora Sabu Rangan, and Alan Joseph.
 
 ## License
 

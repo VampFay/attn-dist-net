@@ -1,4 +1,4 @@
-import {motion} from 'motion/react';
+import {motion, useReducedMotion} from 'motion/react';
 import {
   Activity,
   CircleDotDashed,
@@ -12,11 +12,11 @@ import {useEffect, useState} from 'react';
 import type {HealthStatus} from '../types';
 
 const PIPELINE_OPERATIONS = [
-  {label: 'Input validation and tiling', icon: Layers3},
-  {label: 'Attn-Dist-Net inference', icon: Network},
-  {label: 'Mask and distance decoding', icon: SplitSquareVertical},
-  {label: 'Watershed reconstruction', icon: ScanLine},
-  {label: 'Morphology and export artifacts', icon: FileCheck2},
+  {label: 'Input validation & pre-analytic QC', detail: 'Laplacian focus, blank-glass, and fold artifact checks', icon: Layers3},
+  {label: 'HoVer-Attn ConvNeXtV2 inference', detail: 'Nuclei foreground, HV vector field, and 5-class logits', icon: Network},
+  {label: 'Watershed instance reconstruction', detail: 'Peak detection and boundary-aware touching-nuclei split', icon: SplitSquareVertical},
+  {label: 'XAI attribution & uncertainty triage', detail: 'Per-nucleus calibrated probabilities and Shannon entropy', icon: ScanLine},
+  {label: 'Morphometry & export packaging', detail: 'CSV, QuPath GeoJSON, provenance ledger, and PDF report', icon: FileCheck2},
 ] as const;
 
 interface ProcessingViewProps {
@@ -28,6 +28,7 @@ interface ProcessingViewProps {
 
 export function ProcessingView({caseId, fileName, imageUrl, health}: ProcessingViewProps) {
   const [elapsedTenths, setElapsedTenths] = useState(0);
+  const reduceMotion = useReducedMotion();
 
   useEffect(() => {
     const timer = window.setInterval(() => setElapsedTenths((value) => value + 1), 100);
@@ -35,44 +36,102 @@ export function ProcessingView({caseId, fileName, imageUrl, health}: ProcessingV
   }, []);
 
   return (
-    <motion.div initial={{opacity: 0}} animate={{opacity: 1}} exit={{opacity: 0}} className="absolute inset-0 flex items-center justify-center overflow-y-auto bg-[#090a0c] p-5 lg:p-8">
-      <div className="flex w-full max-w-6xl flex-col items-center justify-center gap-10 lg:flex-row lg:gap-20">
-        <section className="w-full max-w-[420px] shrink-0 rounded-[32px] border border-white/10 bg-[#0c0d10] p-7 shadow-2xl">
-          <header className="mb-6 flex items-end justify-between gap-4">
-            <div><div className="mb-2 flex items-center gap-2 text-[10px] font-bold uppercase text-zinc-500"><Layers3 className="h-3.5 w-3.5 text-blue-500" />Spatial patch analysis</div><div className="font-mono text-3xl font-bold text-white">{(elapsedTenths / 10).toFixed(1)}s</div></div>
-            <div className="text-right"><div className="text-[9px] font-bold uppercase text-zinc-600">Request state</div><div className="mt-1 flex items-center justify-end gap-2 text-[10px] font-mono text-blue-400"><span className="status-pulse h-2 w-2 rounded-full bg-blue-400" />Processing</div></div>
+    <motion.div
+      initial={{opacity: 0}}
+      animate={{opacity: 1}}
+      exit={{opacity: 0}}
+      transition={{duration: reduceMotion ? 0 : 0.15}}
+      className="absolute inset-0 flex items-center justify-center overflow-y-auto bg-[#0d0d0f] p-5 lg:p-8"
+    >
+      <div className="flex w-full max-w-5xl flex-col items-center justify-center gap-10 lg:flex-row lg:gap-16">
+        <section className="w-full max-w-[400px] shrink-0 rounded-xl border border-white/10 bg-[#141417] p-6 shadow-2xl">
+          <header className="mb-5 flex items-end justify-between gap-4">
+            <div>
+              <div className="mb-1.5 flex items-center gap-2 text-[11px] font-semibold uppercase text-neutral-400">
+                <Layers3 className="h-3.5 w-3.5 text-[#56B4E9]" />
+                Patch inference
+              </div>
+              <div className="tabular-nums font-mono text-3xl font-bold text-white">
+                {(elapsedTenths / 10).toFixed(1)}s
+              </div>
+            </div>
+            <div className="text-right">
+              <div className="text-[10px] font-semibold uppercase text-neutral-400">Request state</div>
+              <div className="mt-1 flex items-center justify-end gap-2 font-mono text-[11px] text-[#56B4E9]">
+                <span className="status-pulse h-2 w-2 rounded-full bg-[#56B4E9]" />
+                Running
+              </div>
+            </div>
           </header>
 
           <div className="relative aspect-square overflow-hidden rounded-lg border border-white/10 bg-black">
             {imageUrl ? (
-              <img className="absolute inset-0 h-full w-full object-contain opacity-70" src={imageUrl} alt="Image being analyzed" />
+              <img className="absolute inset-0 h-full w-full object-contain opacity-80" src={imageUrl} alt="Specimen under analysis" />
             ) : (
-              <div className="absolute inset-0 flex items-center justify-center font-mono text-[10px] uppercase text-zinc-500">Preview unavailable</div>
+              <div className="absolute inset-0 flex items-center justify-center font-mono text-[11px] uppercase text-neutral-400">
+                Preview unavailable
+              </div>
             )}
-            <div className="absolute inset-0 grid place-items-center bg-black/35"><div className="grid h-16 w-16 place-items-center rounded-full border border-blue-500/30 bg-black/70"><Activity className="status-pulse h-7 w-7 text-blue-400" /></div></div>
+            <div className="absolute inset-0 grid place-items-center bg-black/30">
+              <div className="grid h-14 w-14 place-items-center rounded-full border border-[#56B4E9]/40 bg-[#0d0d0f]/85">
+                <Activity className="status-pulse h-6 w-6 text-[#56B4E9]" />
+              </div>
+            </div>
           </div>
 
-          <footer className="mt-6 grid grid-cols-2 gap-4 border-t border-white/5 pt-5 font-mono">
-            <div><span className="block text-[9px] uppercase text-zinc-600">Analysis ID</span><strong className="mt-1 block truncate text-xs text-zinc-300">{caseId}</strong></div>
-            <div className="text-right"><span className="block text-[9px] uppercase text-zinc-600">Runtime</span><strong className="mt-1 block text-xs text-emerald-400">{health?.device ?? 'Local'}</strong></div>
-            <div className="col-span-2 min-w-0"><span className="block text-[9px] uppercase text-zinc-600">Input</span><strong className="mt-1 block truncate text-xs text-zinc-400">{fileName}</strong></div>
+          <footer className="mt-5 grid grid-cols-2 gap-4 border-t border-white/10 pt-4 font-mono">
+            <div>
+              <span className="block text-[10px] uppercase text-neutral-400">Analysis ID</span>
+              <strong className="mt-1 block truncate text-xs text-neutral-200">{caseId}</strong>
+            </div>
+            <div className="text-right">
+              <span className="block text-[10px] uppercase text-neutral-400">Runtime</span>
+              <strong className="mt-1 block text-xs text-[#009E73]">{health?.device ?? 'LOCAL'}</strong>
+            </div>
+            <div className="col-span-2 min-w-0">
+              <span className="block text-[10px] uppercase text-neutral-400">Specimen file</span>
+              <strong className="mt-1 block truncate text-xs text-neutral-300">{fileName}</strong>
+            </div>
           </footer>
         </section>
 
         <section className="w-full max-w-xl">
-          <div className="mb-8 flex items-center justify-between gap-4"><h1 className="text-[10px] font-bold uppercase text-zinc-500">Attn-Dist-Net pipeline</h1><span className="rounded border border-white/10 px-2 py-1 font-mono text-[9px] uppercase text-zinc-600">Server-managed operation</span></div>
-          <div className="space-y-6">
-            {PIPELINE_OPERATIONS.map((step) => {
+          <div className="mb-6 flex items-center justify-between gap-4">
+            <h1 className="text-xs font-semibold uppercase tracking-wider text-neutral-400">
+              Server execution pipeline
+            </h1>
+            <span className="rounded border border-white/10 bg-[#141417] px-2.5 py-1 font-mono text-[10px] uppercase text-neutral-300">
+              Atomic HTTP response
+            </span>
+          </div>
+          <div className="space-y-4">
+            {PIPELINE_OPERATIONS.map((step, idx) => {
               const Icon = step.icon;
               return (
-                <div key={step.label} className="flex items-center gap-5 border-l border-white/10 py-1 pl-6">
-                  <div className="grid h-12 w-12 shrink-0 place-items-center rounded-full border border-white/10 bg-white/[0.02] text-zinc-500"><Icon className="h-4 w-4" /></div>
-                  <div><h2 className="text-lg font-bold text-zinc-300">{step.label}</h2><p className="mt-1 text-[10px] font-bold uppercase text-zinc-600">Executed within the active API request</p></div>
-                </div>
+                <motion.div
+                  key={step.label}
+                  initial={reduceMotion ? false : {opacity: 0, y: 6}}
+                  animate={{opacity: 1, y: 0}}
+                  transition={{duration: 0.16, delay: reduceMotion ? 0 : idx * 0.04}}
+                  className="flex items-center gap-4 border-l border-white/15 py-1 pl-5"
+                >
+                  <div className="grid h-10 w-10 shrink-0 place-items-center rounded-lg border border-white/10 bg-[#141417] text-neutral-300">
+                    <Icon className="h-4 w-4" />
+                  </div>
+                  <div>
+                    <h2 className="text-sm font-semibold text-neutral-100">{step.label}</h2>
+                    <p className="mt-0.5 text-xs text-neutral-400">{step.detail}</p>
+                  </div>
+                </motion.div>
               );
             })}
           </div>
-          <div className="mt-8 flex items-start gap-3 rounded-md border border-white/8 bg-[#121317] p-4 text-xs leading-5 text-zinc-500"><CircleDotDashed className="mt-0.5 h-4 w-4 shrink-0 text-blue-400" /><p>The API reports request completion as one atomic response. Elapsed time is measured locally; no stage progress or result values are estimated.</p></div>
+          <div className="mt-6 flex items-start gap-3 rounded-lg border border-white/10 bg-[#141417] p-3.5 text-xs leading-5 text-neutral-400">
+            <CircleDotDashed className="mt-0.5 h-4 w-4 shrink-0 text-[#56B4E9]" />
+            <p>
+              Elapsed time is measured locally. Stage progress is not simulated; all maps, cell classifications, and uncertainty scores return atomically upon completion.
+            </p>
+          </div>
         </section>
       </div>
     </motion.div>

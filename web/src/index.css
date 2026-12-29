@@ -2,8 +2,8 @@
 @source "./";
 
 @theme {
-  --font-sans: Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  --font-mono: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  --font-sans: "Plus Jakarta Sans", Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", "SFMono-Regular", Consolas, "Liberation Mono", monospace;
 }
 
 @layer base {
@@ -22,7 +22,7 @@
   }
 
   body {
-    @apply bg-[#090a0c] text-zinc-300 font-sans antialiased overflow-hidden;
+    @apply bg-[#0d0d0f] text-neutral-200 font-sans antialiased overflow-hidden;
   }
 
   button,
@@ -41,7 +41,7 @@
   a:focus-visible,
   input:focus-visible,
   select:focus-visible {
-    @apply outline-2 outline-offset-2 outline-blue-500;
+    @apply outline-2 outline-offset-2 outline-sky-400;
   }
 
   ::-webkit-scrollbar {
@@ -54,13 +54,17 @@
   }
 
   ::-webkit-scrollbar-thumb {
-    background: rgb(255 255 255 / 12%);
-    border-radius: 4px;
+    background: rgb(255 255 255 / 14%);
+    border-radius: 3px;
   }
 
   ::-webkit-scrollbar-thumb:hover {
-    background: rgb(255 255 255 / 22%);
+    background: rgb(255 255 255 / 26%);
   }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums slashed-zero;
 }
 
 @keyframes status-pulse {
@@ -69,7 +73,7 @@
 }
 
 .status-pulse {
-  animation: status-pulse 1.5s ease-in-out infinite;
+  animation: status-pulse 1.6s ease-in-out infinite;
 }
 
 .range-control {
@@ -85,8 +89,8 @@
   border-radius: 2px;
   background: linear-gradient(
     to right,
-    rgb(59 130 246) 0 var(--range-progress),
-    rgb(63 63 70) var(--range-progress) 100%
+    rgb(86 180 233) 0 var(--range-progress),
+    rgb(64 64 70) var(--range-progress) 100%
   );
 }
 
@@ -95,31 +99,31 @@
   width: 14px;
   height: 14px;
   margin-top: -5.5px;
-  border: 2px solid rgb(9 10 12);
+  border: 2px solid rgb(13 13 15);
   border-radius: 50%;
-  background: rgb(255 255 255);
-  box-shadow: 0 0 0 1px rgb(59 130 246 / 45%);
+  background: rgb(245 245 247);
+  box-shadow: 0 0 0 1px rgb(86 180 233 / 50%);
 }
 
 .range-control::-moz-range-track {
   height: 3px;
   border-radius: 2px;
-  background: rgb(63 63 70);
+  background: rgb(64 64 70);
 }
 
 .range-control::-moz-range-progress {
   height: 3px;
   border-radius: 2px;
-  background: rgb(59 130 246);
+  background: rgb(86 180 233);
 }
 
 .range-control::-moz-range-thumb {
   width: 10px;
   height: 10px;
-  border: 2px solid rgb(9 10 12);
+  border: 2px solid rgb(13 13 15);
   border-radius: 50%;
-  background: rgb(255 255 255);
-  box-shadow: 0 0 0 1px rgb(59 130 246 / 45%);
+  background: rgb(245 245 247);
+  box-shadow: 0 0 0 1px rgb(86 180 233 / 50%);
 }
 
 @media (prefers-reduced-motion: reduce) {

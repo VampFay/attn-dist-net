@@ -249,12 +249,12 @@ def analysis_pdf(
         for label, value in lines:
             details.text(0.08, y, f"{label}:", fontsize=9, weight="bold")
             details.text(0.28, y, value, fontsize=9, family="monospace")
-            y -= 0.045
-        details.text(0.08, y - 0.01, "Locked analysis settings", fontsize=11, weight="bold")
-        y -= 0.055
+            y -= 0.036
+        details.text(0.08, y - 0.015, "Locked analysis settings", fontsize=11, weight="bold")
+        y -= 0.048
         for key, setting_value in provenance.settings.items():
             details.text(0.1, y, f"{key}: {setting_value}", fontsize=9, family="monospace")
-            y -= 0.035
+            y -= 0.030
         if qc is not None:
             raw_flags = qc.get("flags") or []
             flag_text = (
@@ -262,8 +262,8 @@ def analysis_pdf(
                 if isinstance(raw_flags, list) and raw_flags
                 else "none"
             )
-            details.text(0.08, y - 0.01, "Pre-analytic QC", fontsize=11, weight="bold")
-            y -= 0.05
+            details.text(0.08, y - 0.015, "Pre-analytic QC", fontsize=11, weight="bold")
+            y -= 0.042
             details.text(
                 0.1,
                 y,

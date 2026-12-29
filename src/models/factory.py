@@ -4,7 +4,18 @@ import segmentation_models_pytorch as smp
 import torch
 from torch import nn
 
-from src.models.attn_dist_unet import AttnDistUNet, ModelOutput, SOTAAttnHoVerUNet
+from src.models.attn_dist_unet import (
+    AttnDistUNet,
+    AttnHoVerV4UNet,
+    ModelOutput,
+    SOTAAttnHoVerUNet,
+)
+
+HOVER_MODEL_NAMES = frozenset({"hover-attn-dist", "hover-attn-v4"})
+
+
+def is_hover_model_name(model_name: str) -> bool:
+    return model_name in HOVER_MODEL_NAMES
 
 
 class SMPBaseline(nn.Module):
@@ -34,6 +45,7 @@ def build_model(
     encoder_name: str,
     encoder_weights: str | None,
     num_classes: int = 5,
+    stem_channels: int | None = None,
 ) -> nn.Module:
     if model_name == "attn-dist":
         return AttnDistUNet(encoder_name=encoder_name, encoder_weights=encoder_weights)
@@ -42,5 +54,13 @@ def build_model(
             encoder_name=encoder_name,
             num_classes=num_classes,
             encoder_weights=encoder_weights,
+            stem_channels=48 if stem_channels is None else stem_channels,
+        )
+    if model_name == "hover-attn-v4":
+        return AttnHoVerV4UNet(
+            encoder_name=encoder_name,
+            num_classes=num_classes,
+            encoder_weights=encoder_weights,
+            stem_channels=64 if stem_channels is None else stem_channels,
         )
     return SMPBaseline(model_name, encoder_name, encoder_weights)

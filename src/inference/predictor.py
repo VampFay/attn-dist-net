@@ -14,11 +14,29 @@ from src.config import IMAGENET_MEAN, IMAGENET_STD
 from src.inference.postprocessing import (
     PostprocessConfig,
     assign_instance_types,
+    compute_instance_uncertainty,
+    filter_instances_by_class_min_size,
     postprocess_hover_instances,
     postprocess_instances,
 )
-from src.models.attn_dist_unet import SOTAAttnHoVerUNet
-from src.models.factory import build_model
+from src.models.attn_dist_unet import AttnHoVerV4UNet, SOTAAttnHoVerUNet
+from src.models.factory import build_model, is_hover_model_name
+
+TTAMode = Literal["none", "flip4", "d4"]
+
+
+def _invert_hv_view(
+    hv_view: torch.Tensor, *, swap_xy: bool, sign_x: float, sign_y: float
+) -> torch.Tensor:
+    """Invert HoVer [B, 2, H, W] directional channels after spatial inverse transform."""
+    if swap_xy:
+        h_new = hv_view[:, 1] * sign_x
+        v_new = hv_view[:, 0] * sign_y
+        return torch.stack((h_new, v_new), dim=1)
+    out = hv_view.clone()
+    out[:, 0] *= sign_x
+    out[:, 1] *= sign_y
+    return out
 
 
 class AttnDistInference:
@@ -31,6 +49,7 @@ class AttnDistInference:
         postprocess: PostprocessConfig | None = None,
         distance_activation: Literal["identity", "sigmoid"] = "identity",
         tile_batch_size: int = 8,
+        temperature: float = 1.0,
     ) -> None:
         if overlap < 0 or overlap >= tile_size:
             raise ValueError("Overlap must be non-negative and smaller than tile size")
@@ -38,6 +57,8 @@ class AttnDistInference:
             raise ValueError("Tile batch size must be positive")
         if distance_activation not in {"identity", "sigmoid"}:
             raise ValueError(f"Unsupported distance activation: {distance_activation}")
+        if temperature <= 0:
+            raise ValueError("Temperature must be positive")
         self.model = model.to(device).eval()
         self.device = torch.device(device)
         self.tile_size = tile_size
@@ -45,7 +66,8 @@ class AttnDistInference:
         self.tile_batch_size = tile_batch_size
         self.postprocess = postprocess or PostprocessConfig()
         self.distance_activation = distance_activation
-        self.is_hover_model = isinstance(model, SOTAAttnHoVerUNet)
+        self.temperature = temperature
+        self.is_hover_model = isinstance(model, (SOTAAttnHoVerUNet, AttnHoVerV4UNet))
 
     @classmethod
     def from_checkpoint(
@@ -87,6 +109,10 @@ class AttnDistInference:
         encoder_name = str(saved_config.get("encoder", encoder_name))
         num_classes = int(saved_config.get("num_classes", 5))
         saved_postprocess = checkpoint.get("postprocessing", {})
+        raw_class_min = saved_postprocess.get("class_min_sizes")
+        class_min_sizes = (
+            tuple(int(v) for v in raw_class_min) if isinstance(raw_class_min, list) else None
+        )
         postprocess = PostprocessConfig(
             mask_threshold=float(
                 saved_postprocess.get("mask_threshold", saved_config.get("threshold", 0.5))
@@ -111,10 +137,14 @@ class AttnDistInference:
                     "peak_window_size", saved_config.get("peak_window_size", 7)
                 )
             ),
+            boundary_weight=float(saved_postprocess.get("boundary_weight", 0.5)),
+            fill_holes=bool(saved_postprocess.get("fill_holes", True)),
+            fixed_sobel_scale=bool(saved_postprocess.get("fixed_sobel_scale", True)),
+            class_min_sizes=class_min_sizes,
         )
         model = (
             build_model(model_name, encoder_name, encoder_weights=None, num_classes=num_classes)
-            if model_name == "hover-attn-dist"
+            if is_hover_model_name(model_name)
             else build_model(model_name, encoder_name, encoder_weights=None)
         )
         model.load_state_dict(checkpoint["model_state_dict"], strict=True)
@@ -126,11 +156,13 @@ class AttnDistInference:
         )
         if distance_activation not in {"identity", "sigmoid"}:
             raise ValueError(f"Unsupported distance activation: {distance_activation}")
+        temperature = float(checkpoint.get("calibration", {}).get("temperature", 1.0))
         return cls(
             model,
             device,
             postprocess=postprocess,
             distance_activation=cast(Literal["identity", "sigmoid"], distance_activation),
+            temperature=temperature,
             **kwargs,
         )
 
@@ -150,26 +182,72 @@ class AttnDistInference:
     @staticmethod
     def _tta_transforms(
         use_tta: bool,
+        tta_mode: TTAMode | None = None,
     ) -> list[
-        tuple[Callable[[torch.Tensor], torch.Tensor], Callable[[torch.Tensor], torch.Tensor]]
+        tuple[
+            Callable[[torch.Tensor], torch.Tensor],
+            Callable[[torch.Tensor], torch.Tensor],
+            tuple[bool, float, float],
+        ]
     ]:
+        """Return (forward, inverse, (swap_xy, sign_x, sign_y)) tuples for TTA.
+
+        - `none`: 1 view (identity)
+        - `flip4`: 4 views (id, fliplr, flipud, rot180)
+        - `d4`: full 8-view Dihedral D4 group (adds rot90, rot270, transpose, anti-transpose)
+        """
+        mode: TTAMode = tta_mode if tta_mode is not None else ("flip4" if use_tta else "none")
         transforms: list[
-            tuple[Callable[[torch.Tensor], torch.Tensor], Callable[[torch.Tensor], torch.Tensor]]
-        ] = [(lambda value: value, lambda value: value)]
-        if use_tta:
+            tuple[
+                Callable[[torch.Tensor], torch.Tensor],
+                Callable[[torch.Tensor], torch.Tensor],
+                tuple[bool, float, float],
+            ]
+        ] = [
+            (lambda value: value, lambda value: value, (False, 1.0, 1.0)),
+        ]
+        if mode in {"flip4", "d4"}:
             transforms.extend(
                 [
                     (
                         lambda value: torch.flip(value, (-1,)),
                         lambda value: torch.flip(value, (-1,)),
+                        (False, -1.0, 1.0),
                     ),
                     (
                         lambda value: torch.flip(value, (-2,)),
                         lambda value: torch.flip(value, (-2,)),
+                        (False, 1.0, -1.0),
                     ),
                     (
                         lambda value: torch.flip(value, (-2, -1)),
                         lambda value: torch.flip(value, (-2, -1)),
+                        (False, -1.0, -1.0),
+                    ),
+                ]
+            )
+        if mode == "d4":
+            transforms.extend(
+                [
+                    (
+                        lambda value: torch.rot90(value, 1, (-2, -1)),
+                        lambda value: torch.rot90(value, 3, (-2, -1)),
+                        (True, -1.0, 1.0),
+                    ),
+                    (
+                        lambda value: torch.rot90(value, 3, (-2, -1)),
+                        lambda value: torch.rot90(value, 1, (-2, -1)),
+                        (True, 1.0, -1.0),
+                    ),
+                    (
+                        lambda value: torch.transpose(value, -2, -1),
+                        lambda value: torch.transpose(value, -2, -1),
+                        (True, 1.0, 1.0),
+                    ),
+                    (
+                        lambda value: torch.flip(torch.transpose(value, -2, -1), (-2, -1)),
+                        lambda value: torch.transpose(torch.flip(value, (-2, -1)), -2, -1),
+                        (True, -1.0, -1.0),
                     ),
                 ]
             )
@@ -177,15 +255,24 @@ class AttnDistInference:
 
     @torch.inference_mode()
     def _predict_patch_batch(
-        self, patches: Sequence[np.ndarray], use_tta: bool
+        self,
+        patches: Sequence[np.ndarray],
+        use_tta: bool,
+        *,
+        tta_mode: TTAMode | None = None,
     ) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
         if not patches:
             return []
+        transforms = self._tta_transforms(use_tta, tta_mode=tta_mode)
+        needs_square = len(transforms) > 4
         shapes = [patch.shape[:2] for patch in patches]
         max_height = max(height for height, _ in shapes)
         max_width = max(width for _, width in shapes)
         padded_height = max_height + (-max_height) % 32
         padded_width = max_width + (-max_width) % 32
+        if needs_square:
+            side = max(padded_height, padded_width)
+            padded_height = padded_width = side
         tensors = []
         for patch in patches:
             tensor = self._to_tensor(patch)
@@ -195,10 +282,9 @@ class AttnDistInference:
             )
             tensors.append(tensor)
         batch = torch.cat(tensors, dim=0).to(self.device)
-        transforms = self._tta_transforms(use_tta)
         num_views = len(transforms)
         batch_size = len(patches)
-        augmented = torch.cat([forward(batch) for forward, _ in transforms], dim=0)
+        augmented = torch.cat([forward(batch) for forward, _, _ in transforms], dim=0)
         output = self.model(augmented)
         mask_probabilities = torch.sigmoid(output.mask_logits)
         distance_predictions = (
@@ -208,7 +294,7 @@ class AttnDistInference:
         )
         restored_masks = []
         restored_distances = []
-        for view_index, (_, inverse) in enumerate(transforms):
+        for view_index, (_, inverse, _) in enumerate(transforms):
             start = view_index * batch_size
             end = start + batch_size
             restored_masks.append(inverse(mask_probabilities[start:end])[:, 0])
@@ -237,15 +323,24 @@ class AttnDistInference:
 
     @torch.inference_mode()
     def _predict_hover_patch_batch(
-        self, patches: Sequence[np.ndarray], use_tta: bool
+        self,
+        patches: Sequence[np.ndarray],
+        use_tta: bool,
+        *,
+        tta_mode: TTAMode | None = None,
     ) -> list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
         if not patches:
             return []
+        transforms = self._tta_transforms(use_tta, tta_mode=tta_mode)
+        needs_square = len(transforms) > 4
         shapes = [patch.shape[:2] for patch in patches]
         max_height = max(height for height, _ in shapes)
         max_width = max(width for _, width in shapes)
         padded_height = max_height + (-max_height) % 32
         padded_width = max_width + (-max_width) % 32
+        if needs_square:
+            side = max(padded_height, padded_width)
+            padded_height = padded_width = side
         tensors = []
         for patch in patches:
             tensor = self._to_tensor(patch)
@@ -255,10 +350,9 @@ class AttnDistInference:
             )
             tensors.append(tensor)
         batch = torch.cat(tensors, dim=0).to(self.device)
-        transforms = self._tta_transforms(use_tta)
         num_views = len(transforms)
         batch_size = len(patches)
-        augmented = torch.cat([forward(batch) for forward, _ in transforms], dim=0)
+        augmented = torch.cat([forward(batch) for forward, _, _ in transforms], dim=0)
         output = self.model(augmented)
         mask_probabilities = torch.sigmoid(output.mask_logits)
         distance_predictions = (
@@ -276,7 +370,7 @@ class AttnDistInference:
             )
         )
         type_probs_raw = (
-            torch.softmax(output.type_logits, dim=1)
+            torch.softmax(output.type_logits / float(self.temperature), dim=1)
             if output.type_logits is not None
             else torch.zeros(
                 (augmented.shape[0], 2, padded_height, padded_width),
@@ -284,22 +378,18 @@ class AttnDistInference:
                 device=self.device,
             )
         )
-        # Flipping horizontally reverses horizontal HV sign (view 1 & 3);
-        # flipping vertically reverses vertical HV sign (view 2 & 3).
-        hv_signs = ((1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0))
         restored_masks, restored_dists, restored_hv, restored_types = [], [], [], []
-        for view_index, (_, inverse) in enumerate(transforms):
+        for view_index, (_, inverse, (swap_xy, sx, sy)) in enumerate(transforms):
             start = view_index * batch_size
             end = start + batch_size
             restored_masks.append(inverse(mask_probabilities[start:end])[:, 0])
             restored_dists.append(
                 torch.clamp(inverse(distance_predictions[start:end])[:, 0], 0.0, 1.0)
             )
-            hv_view = inverse(hv_raw[start:end]).clone()
-            sx, sy = hv_signs[view_index]
-            hv_view[:, 0] *= sx
-            hv_view[:, 1] *= sy
-            restored_hv.append(hv_view)
+            hv_view = inverse(hv_raw[start:end])
+            restored_hv.append(
+                _invert_hv_view(hv_view, swap_xy=swap_xy, sign_x=sx, sign_y=sy)
+            )
             restored_types.append(inverse(type_probs_raw[start:end]))
 
         mask_stack = torch.stack(restored_masks, dim=0)
@@ -336,10 +426,18 @@ class AttnDistInference:
             starts.append(length - tile_size)
         return starts
 
-    def _predict_tiled(self, image: np.ndarray, use_tta: bool) -> tuple[np.ndarray, ...]:
+    def _predict_tiled(
+        self,
+        image: np.ndarray,
+        use_tta: bool,
+        *,
+        tta_mode: TTAMode | None = None,
+    ) -> tuple[np.ndarray, ...]:
         height, width = image.shape[:2]
         if height <= self.tile_size and width <= self.tile_size:
-            return self._predict_patch(image, use_tta)
+            if tta_mode is None:
+                return self._predict_patch(image, use_tta)
+            return self._predict_patch_batch([image], use_tta, tta_mode=tta_mode)[0]
         totals = [np.zeros((height, width), dtype=np.float32) for _ in range(3)]
         weights = np.zeros((height, width), dtype=np.float32)
         axis = np.hanning(self.tile_size).astype(np.float32)
@@ -367,7 +465,7 @@ class AttnDistInference:
             for offset in range(0, len(coords), self.tile_batch_size):
                 chunk = coords[offset : offset + self.tile_batch_size]
                 patches = [image[y : y + self.tile_size, x : x + self.tile_size] for y, x in chunk]
-                batch_preds = self._predict_patch_batch(patches, use_tta)
+                batch_preds = self._predict_patch_batch(patches, use_tta, tta_mode=tta_mode)
                 for (y, x), patch, predictions in zip(chunk, patches, batch_preds, strict=True):
                     patch_height, patch_width = patch.shape[:2]
                     weight = blending[:patch_height, :patch_width]
@@ -385,8 +483,15 @@ class AttnDistInference:
         min_size: int | None = None,
         gaussian_sigma: float | None = None,
         peak_window_size: int | None = None,
-    ) -> dict[str, np.ndarray]:
-        maps = self.predict_maps(image, use_tta)
+        *,
+        tta_mode: TTAMode | None = None,
+        include_uncertainty: bool = False,
+    ) -> dict[str, Any]:
+        maps = (
+            self.predict_maps(image, use_tta)
+            if tta_mode is None
+            else self.predict_maps(image, use_tta, tta_mode=tta_mode)
+        )
         mask = maps["mask"]
         distance = maps["dist_map"]
         settings = PostprocessConfig(
@@ -403,6 +508,10 @@ class AttnDistInference:
             peak_window_size=self.postprocess.peak_window_size
             if peak_window_size is None
             else peak_window_size,
+            boundary_weight=self.postprocess.boundary_weight,
+            fill_holes=self.postprocess.fill_holes,
+            fixed_sobel_scale=self.postprocess.fixed_sobel_scale,
+            class_min_sizes=self.postprocess.class_min_sizes,
         )
         if self.is_hover_model:
             hv_map = maps["hv_map"]
@@ -414,8 +523,11 @@ class AttnDistInference:
                 settings.min_size,
                 settings.gaussian_sigma,
                 settings.peak_window_size,
+                boundary_weight=settings.boundary_weight,
+                fill_holes=settings.fill_holes,
+                fixed_sobel_scale=settings.fixed_sobel_scale,
             )
-            output: dict[str, np.ndarray] = {
+            output: dict[str, Any] = {
                 "mask": mask,
                 "dist_map": distance,
                 "tta_disagreement": maps["tta_disagreement"],
@@ -423,8 +535,21 @@ class AttnDistInference:
                 "instances": instances,
             }
             if "type_probs" in maps:
+                type_map = assign_instance_types(instances, maps["type_probs"])
+                if settings.class_min_sizes is not None:
+                    instances, type_map = filter_instances_by_class_min_size(
+                        instances, type_map, settings.class_min_sizes
+                    )
+                    output["instances"] = instances
                 output["type_probs"] = maps["type_probs"]
-                output["type_map"] = assign_instance_types(instances, maps["type_probs"])
+                output["type_map"] = type_map
+            if include_uncertainty:
+                output["instance_uncertainty"] = compute_instance_uncertainty(
+                    output["instances"],
+                    maps.get("type_probs"),
+                    maps["tta_disagreement"],
+                    temperature=1.0,  # type_probs already temperature-scaled
+                )
             return output
         instances = postprocess_instances(
             mask,
@@ -435,17 +560,30 @@ class AttnDistInference:
             settings.gaussian_sigma,
             settings.peak_window_size,
         )
-        return {
+        out: dict[str, Any] = {
             "mask": mask,
             "dist_map": distance,
             "tta_disagreement": maps["tta_disagreement"],
             "instances": instances,
         }
+        if include_uncertainty:
+            out["instance_uncertainty"] = compute_instance_uncertainty(
+                instances, None, maps["tta_disagreement"]
+            )
+        return out
 
-    def _predict_tiled_hover(self, image: np.ndarray, use_tta: bool) -> dict[str, np.ndarray]:
+    def _predict_tiled_hover(
+        self,
+        image: np.ndarray,
+        use_tta: bool,
+        *,
+        tta_mode: TTAMode | None = None,
+    ) -> dict[str, np.ndarray]:
         height, width = image.shape[:2]
         if height <= self.tile_size and width <= self.tile_size:
-            mask, dist, tta, hv, types = self._predict_hover_patch_batch([image], use_tta)[0]
+            mask, dist, tta, hv, types = self._predict_hover_patch_batch(
+                [image], use_tta, tta_mode=tta_mode
+            )[0]
             return {
                 "mask": mask,
                 "dist_map": dist,
@@ -470,7 +608,7 @@ class AttnDistInference:
         for offset in range(0, len(coords), self.tile_batch_size):
             chunk = coords[offset : offset + self.tile_batch_size]
             patches = [image[y : y + self.tile_size, x : x + self.tile_size] for y, x in chunk]
-            preds = self._predict_hover_patch_batch(patches, use_tta)
+            preds = self._predict_hover_patch_batch(patches, use_tta, tta_mode=tta_mode)
             for (y, x), patch, (mask_p, dist_p, tta_p, hv_p, type_p) in zip(
                 chunk, patches, preds, strict=True
             ):
@@ -496,10 +634,18 @@ class AttnDistInference:
             "type_probs": type_total / norm[None],
         }
 
-    def predict_maps(self, image: np.ndarray, use_tta: bool = False) -> dict[str, np.ndarray]:
+    def predict_maps(
+        self,
+        image: np.ndarray,
+        use_tta: bool = False,
+        *,
+        tta_mode: TTAMode | None = None,
+    ) -> dict[str, np.ndarray]:
         if self.is_hover_model:
-            return self._predict_tiled_hover(image, use_tta)
-        mask, distance, tta_disagreement = self._predict_tiled(image, use_tta)
+            return self._predict_tiled_hover(image, use_tta, tta_mode=tta_mode)
+        mask, distance, tta_disagreement = self._predict_tiled(
+            image, use_tta, tta_mode=tta_mode
+        )
         return {
             "mask": mask,
             "dist_map": distance,
@@ -511,6 +657,8 @@ class AttnDistInference:
         images: Sequence[np.ndarray],
         use_tta: bool = False,
         batch_size: int = 8,
+        *,
+        tta_mode: TTAMode | None = None,
     ) -> list[dict[str, np.ndarray]]:
         if batch_size < 1:
             raise ValueError("Batch size must be positive")
@@ -525,7 +673,7 @@ class AttnDistInference:
                 chunk = images[offset : offset + batch_size]
                 if self.is_hover_model:
                     for mask, distance, tta, hv, types in self._predict_hover_patch_batch(
-                        chunk, use_tta
+                        chunk, use_tta, tta_mode=tta_mode
                     ):
                         results.append(
                             {
@@ -537,7 +685,9 @@ class AttnDistInference:
                             }
                         )
                 else:
-                    for mask, distance, tta in self._predict_patch_batch(chunk, use_tta):
+                    for mask, distance, tta in self._predict_patch_batch(
+                        chunk, use_tta, tta_mode=tta_mode
+                    ):
                         results.append(
                             {
                                 "mask": mask,
@@ -546,4 +696,4 @@ class AttnDistInference:
                             }
                         )
             return results
-        return [self.predict_maps(image, use_tta=use_tta) for image in images]
+        return [self.predict_maps(image, use_tta=use_tta, tta_mode=tta_mode) for image in images]

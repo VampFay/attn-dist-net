@@ -336,7 +336,7 @@ def test_hf_hub_export_safetensors_onnx_and_reload(tmp_path: Path) -> None:
     artifacts = export_hf_bundle(
         ckpt_path,
         bundle_dir,
-        repo_id="VampFay/attn-dist-net-v4-pannuke",
+        repo_id="faywho/attn-dist-net-v5-pannuke",
         export_onnx=has_onnx,
         metrics={"bPQ": 0.6812, "mPQ": 0.5145},
     )

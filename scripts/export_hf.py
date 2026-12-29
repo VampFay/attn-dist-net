@@ -20,7 +20,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--repo-id",
-        default="VampFay/attn-dist-net-v4-pannuke",
+        default="faywho/attn-dist-net-v5-pannuke",
         help="Target Hugging Face Hub repository ID",
     )
     parser.add_argument(

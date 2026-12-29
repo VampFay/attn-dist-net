@@ -183,7 +183,7 @@ def export_hf_bundle(
     checkpoint_path: Path,
     output_dir: Path,
     *,
-    repo_id: str = "VampFay/attn-dist-net-v4-pannuke",
+    repo_id: str = "faywho/attn-dist-net-v5-pannuke",
     export_onnx: bool = True,
     onnx_opset: int = 18,
     metrics: Mapping[str, float] | None = None,

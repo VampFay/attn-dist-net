@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -71,7 +72,7 @@ def _tissue_sample_weights(
 
 
 def compute_type_class_weights(
-    type_path, train_ids: np.ndarray, num_classes: int = 6
+    type_path: Path | str, train_ids: np.ndarray, num_classes: int = 6
 ) -> tuple[float, ...]:
     instance_types = np.load(type_path, mmap_mode="r")
     counts = np.zeros(num_classes, dtype=np.float64)

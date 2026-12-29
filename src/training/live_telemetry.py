@@ -49,7 +49,7 @@ def _unnormalize_image(image_chw: np.ndarray) -> np.ndarray:
     mean = np.asarray(IMAGENET_MEAN, dtype=np.float32).reshape(3, 1, 1)
     std = np.asarray(IMAGENET_STD, dtype=np.float32).reshape(3, 1, 1)
     rgb = np.clip((image_chw.astype(np.float32) * std + mean) * 255.0, 0.0, 255.0)
-    return np.transpose(rgb, (1, 2, 0)).astype(np.uint8)
+    return np.asarray(np.transpose(rgb, (1, 2, 0)), dtype=np.uint8)
 
 
 def _overlay_classes_and_contours(

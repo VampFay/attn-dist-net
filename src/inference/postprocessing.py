@@ -269,7 +269,7 @@ def _merge_weak_splits(
             root_to_new[r] = next_id
             next_id += 1
         lut[old_id] = root_to_new[r]
-    return lut[inst]
+    return np.asarray(lut[inst], dtype=np.int32)
 
 
 def postprocess_hover_instances(

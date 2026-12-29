@@ -321,7 +321,7 @@ def perform_analysis(
             flagged_borderline_neo = 0
 
             for row in enriched_measurements:
-                iid = int(row["instance_id"])
+                iid = int(float(str(row["instance_id"])))
                 mask_i = instances_arr == iid
                 if not np.any(mask_i):
                     continue
@@ -355,11 +355,12 @@ def perform_analysis(
                 row["xai_flag"] = xai_flag
 
                 type_counts[str(pred_cid)] += 1
-                type_areas[str(pred_cid)] += int(row["area_px"])
+                area_px = int(float(str(row["area_px"])))
+                type_areas[str(pred_cid)] += area_px
                 all_confs.append(conf)
                 all_entropies.append(ent)
                 if pred_cid == 1:
-                    neo_areas.append(float(row["area_px"]))
+                    neo_areas.append(float(area_px))
                     neo_confs.append(conf)
 
             hover_payload["type_counts"] = {k: v for k, v in type_counts.items() if v > 0}

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import importlib.util
 import json
 from pathlib import Path
 from typing import Any
@@ -330,18 +331,20 @@ def test_hf_hub_export_safetensors_onnx_and_reload(tmp_path: Path) -> None:
         ckpt_path,
     )
 
+    has_onnx = importlib.util.find_spec("onnx") is not None
     bundle_dir = tmp_path / "hf_bundle"
     artifacts = export_hf_bundle(
         ckpt_path,
         bundle_dir,
         repo_id="VampFay/attn-dist-net-v4-pannuke",
-        export_onnx=True,
+        export_onnx=has_onnx,
         metrics={"bPQ": 0.6812, "mPQ": 0.5145},
     )
     assert artifacts["weights"].is_file()
     assert artifacts["config"].is_file()
     assert artifacts["readme"].is_file()
-    assert artifacts["onnx"].is_file()
+    if has_onnx:
+        assert artifacts["onnx"].is_file()
 
     readme = artifacts["readme"].read_text(encoding="utf-8")
     assert "license: cc-by-nc-sa-4.0" in readme

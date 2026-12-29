@@ -682,11 +682,23 @@ function drawOscilloscope(steps) {
 function drawSvgChart(svgId, legendId, series, xVals, refs = [], fixedY = null) {
   const svg = document.getElementById(svgId);
   const legend = document.getElementById(legendId);
-  legend.innerHTML = "";
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const svgEl = (tag, attrs, text) => {
+    const node = document.createElementNS(SVG_NS, tag);
+    Object.entries(attrs).forEach(([k, v]) => node.setAttribute(k, String(v)));
+    if (text !== undefined) node.textContent = String(text);
+    return node;
+  };
+
+  legend.replaceChildren();
   series.forEach(s => {
     const el = document.createElement("span");
     el.className = "legend-btn" + (app.hidden.has(s.k) ? " off" : "");
-    el.innerHTML = `<i class="swatch" style="background:${s.c}"></i>${s.l}`;
+    const swatch = document.createElement("i");
+    swatch.className = "swatch";
+    swatch.style.background = s.c;
+    el.appendChild(swatch);
+    el.appendChild(document.createTextNode(s.l));
     el.onclick = () => {
       app.hidden.has(s.k) ? app.hidden.delete(s.k) : app.hidden.add(s.k);
       if (app.data) render(app.data);
@@ -702,8 +714,10 @@ function drawSvgChart(svgId, legendId, series, xVals, refs = [], fixedY = null) 
   refs.forEach(r => ys.push(r.y));
 
   if (!xVals.length || !ys.length) {
-    svg.innerHTML = `<line x1="${p.l}" y1="${H-p.b}" x2="${W-p.r}" y2="${H-p.b}" stroke="rgba(255,255,255,0.08)"/>` +
-      `<text x="320" y="114" text-anchor="middle" fill="#555e70" font-size="11" font-family="JetBrains Mono, monospace">telemetry armed — curve plots on Epoch 1 completion</text>`;
+    svg.replaceChildren(
+      svgEl("line", { x1: p.l, y1: H - p.b, x2: W - p.r, y2: H - p.b, stroke: "rgba(255,255,255,0.08)" }),
+      svgEl("text", { x: 320, y: 114, "text-anchor": "middle", fill: "#555e70", "font-size": 11, "font-family": "JetBrains Mono, monospace" }, "telemetry armed — curve plots on Epoch 1 completion"),
+    );
     return;
   }
 
@@ -718,17 +732,17 @@ function drawSvgChart(svgId, legendId, series, xVals, refs = [], fixedY = null) 
   const sx = x => p.l + ((x - x0) / (x1 - x0)) * pw;
   const sy = y => p.t + ph - ((y - y0) / (y1 - y0)) * ph;
 
-  let out = "";
+  const frag = document.createDocumentFragment();
   for (let i = 0; i <= 4; i++) {
     const v = y0 + (i / 4) * (y1 - y0), y = sy(v);
-    out += `<line x1="${p.l}" y1="${y}" x2="${W-p.r}" y2="${y}" stroke="rgba(255,255,255,0.05)"/>`;
-    out += `<text x="${p.l-6}" y="${y+3.5}" text-anchor="end" fill="#555e70" font-size="9.5" font-family="JetBrains Mono, monospace">${v.toFixed(2)}</text>`;
+    frag.appendChild(svgEl("line", { x1: p.l, y1: y, x2: W - p.r, y2: y, stroke: "rgba(255,255,255,0.05)" }));
+    frag.appendChild(svgEl("text", { x: p.l - 6, y: y + 3.5, "text-anchor": "end", fill: "#555e70", "font-size": 9.5, "font-family": "JetBrains Mono, monospace" }, v.toFixed(2)));
   }
   refs.forEach(r => {
     const y = sy(r.y);
     if (y >= p.t && y <= H - p.b) {
-      out += `<line x1="${p.l}" y1="${y}" x2="${W-p.r}" y2="${y}" stroke="${r.c}" stroke-dasharray="3 4" opacity="0.6"/>`;
-      out += `<text x="${W-p.r-4}" y="${y-4}" text-anchor="end" fill="${r.c}" font-size="9.5" font-family="JetBrains Mono, monospace">${r.l}</text>`;
+      frag.appendChild(svgEl("line", { x1: p.l, y1: y, x2: W - p.r, y2: y, stroke: r.c, "stroke-dasharray": "3 4", opacity: 0.6 }));
+      frag.appendChild(svgEl("text", { x: W - p.r - 4, y: y - 4, "text-anchor": "end", fill: r.c, "font-size": 9.5, "font-family": "JetBrains Mono, monospace" }, r.l));
     }
   });
   active.forEach(s => {
@@ -736,16 +750,18 @@ function drawSvgChart(svgId, legendId, series, xVals, refs = [], fixedY = null) 
     for (let i = 0; i < xVals.length; i++) {
       if (s.v[i] !== null && Number.isFinite(s.v[i])) pts.push(`${sx(xVals[i]).toFixed(1)},${sy(s.v[i]).toFixed(1)}`);
     }
-    if (pts.length >= 2) out += `<polyline fill="none" stroke="${s.c}" stroke-width="2" points="${pts.join(" ")}"/>`;
+    if (pts.length >= 2) frag.appendChild(svgEl("polyline", { fill: "none", stroke: s.c, "stroke-width": 2, points: pts.join(" ") }));
     if (pts.length >= 1) {
       const [cx, cy] = pts[pts.length - 1].split(",");
-      out += `<circle cx="${cx}" cy="${cy}" r="3.2" fill="${s.c}"/>`;
+      frag.appendChild(svgEl("circle", { cx, cy, r: 3.2, fill: s.c }));
     }
   });
-  out += `<line id="${svgId}-xhair" x1="-10" y1="${p.t}" x2="-10" y2="${H-p.b}" stroke="rgba(255,255,255,0.22)" stroke-dasharray="2 3" style="display:none"/>`;
-  out += `<text x="${p.l}" y="${H-5}" fill="#555e70" font-size="9.5" font-family="JetBrains Mono, monospace">Ep ${x0}</text>`;
-  out += `<text x="${W-p.r}" y="${H-5}" text-anchor="end" fill="#555e70" font-size="9.5" font-family="JetBrains Mono, monospace">Ep ${xVals[xVals.length-1]}</text>`;
-  svg.innerHTML = out;
+  const xhairEl = svgEl("line", { id: `${svgId}-xhair`, x1: -10, y1: p.t, x2: -10, y2: H - p.b, stroke: "rgba(255,255,255,0.22)", "stroke-dasharray": "2 3" });
+  xhairEl.style.display = "none";
+  frag.appendChild(xhairEl);
+  frag.appendChild(svgEl("text", { x: p.l, y: H - 5, fill: "#555e70", "font-size": 9.5, "font-family": "JetBrains Mono, monospace" }, `Ep ${x0}`));
+  frag.appendChild(svgEl("text", { x: W - p.r, y: H - 5, "text-anchor": "end", fill: "#555e70", "font-size": 9.5, "font-family": "JetBrains Mono, monospace" }, `Ep ${xVals[xVals.length - 1]}`));
+  svg.replaceChildren(frag);
 
   const xhair = document.getElementById(`${svgId}-xhair`);
   const tip = document.getElementById("tooltip");
@@ -756,9 +772,21 @@ function drawSvgChart(svgId, legendId, series, xVals, refs = [], fixedY = null) 
     const idx = Math.round(ratio * (xVals.length - 1));
     const cx = sx(xVals[idx]);
     xhair.setAttribute("x1", cx); xhair.setAttribute("x2", cx); xhair.style.display = "block";
-    const rows = [`<div style="color:#8d96a8;margin-bottom:3px">EPOCH ${xVals[idx]}</div>`];
-    active.forEach(s => rows.push(`<div><span style="color:${s.c}">● ${s.l}:</span> ${fmt(s.v[idx], 4)}</div>`));
-    tip.innerHTML = rows.join("");
+    tip.replaceChildren();
+    const head = document.createElement("div");
+    head.style.color = "#8d96a8";
+    head.style.marginBottom = "3px";
+    head.textContent = `EPOCH ${xVals[idx]}`;
+    tip.appendChild(head);
+    active.forEach(s => {
+      const row = document.createElement("div");
+      const dot = document.createElement("span");
+      dot.style.color = s.c;
+      dot.textContent = `● ${s.l}:`;
+      row.appendChild(dot);
+      row.appendChild(document.createTextNode(` ${fmt(s.v[idx], 4)}`));
+      tip.appendChild(row);
+    });
     tip.style.display = "block";
     tip.style.left = `${Math.min(e.clientX + 14, window.innerWidth - 190)}px`;
     tip.style.top = `${e.clientY - 12}px`;
@@ -905,16 +933,29 @@ function render(payload) {
   ], epochs);
 
   document.getElementById("ledgerCount").textContent = `${hist.length} epochs`;
-  document.getElementById("ledgerBody").innerHTML = hist.slice().reverse().map(r => {
+  const ledgerBody = document.getElementById("ledgerBody");
+  ledgerBody.replaceChildren();
+  hist.slice().reverse().forEach(r => {
     const isBest = best.best_epoch && r.epoch === best.best_epoch;
-    return `<tr class="${isBest ? "best-row" : ""}">
-      <td>${r.epoch}${isBest ? " ★" : ""}</td>
-      <td>${fmt(r.train_loss)}</td><td>${fmt(r.validation_loss)}</td>
-      <td>${fmt(r.validation_dice)}</td><td>${fmt(r.validation_iou)}</td>
-      <td>${fmt(r.validation_pq)}</td><td>${fmt(r.validation_bpq)}</td>
-      <td>${fmt(r.validation_mpq)}</td><td>${Number(r.learning_rate).toExponential(2)}</td>
-    </tr>`;
-  }).join("");
+    const tr = document.createElement("tr");
+    if (isBest) tr.className = "best-row";
+    [
+      `${r.epoch}${isBest ? " ★" : ""}`,
+      fmt(r.train_loss),
+      fmt(r.validation_loss),
+      fmt(r.validation_dice),
+      fmt(r.validation_iou),
+      fmt(r.validation_pq),
+      fmt(r.validation_bpq),
+      fmt(r.validation_mpq),
+      Number(r.learning_rate).toExponential(2),
+    ].forEach(val => {
+      const td = document.createElement("td");
+      td.textContent = String(val);
+      tr.appendChild(td);
+    });
+    ledgerBody.appendChild(tr);
+  });
 }
 
 // Interactive Controls

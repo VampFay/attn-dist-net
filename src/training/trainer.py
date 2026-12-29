@@ -135,7 +135,9 @@ class Trainer:
         train_ids, _, _ = official_fold_split(
             folds, config.train_fold, config.validation_fold, config.test_fold
         )
-        weights = compute_type_class_weights(type_path, train_ids, num_classes=config.num_classes + 1)
+        weights = compute_type_class_weights(
+            type_path, train_ids, num_classes=config.num_classes + 1
+        )
         LOGGER.info("Using Fold-%d rare-class type weights: %s", config.train_fold, weights)
         return weights
 

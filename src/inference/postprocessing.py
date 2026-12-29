@@ -238,21 +238,24 @@ def _merge_weak_splits(
     if np.any(h_diff):
         ys, xs = np.nonzero(h_diff)
         e_vals = np.maximum(boundary[ys, xs], boundary[ys, xs + 1])
-        for a, b, e in zip(h_a[ys, xs].tolist(), h_b[ys, xs].tolist(), e_vals.tolist()):
+        for a, b, e in zip(
+            h_a[ys, xs].tolist(), h_b[ys, xs].tolist(), e_vals.tolist(), strict=True
+        ):
             key = (a, b) if a < b else (b, a)
             pair_energy.setdefault(key, []).append(e)
     if np.any(v_diff):
         ys, xs = np.nonzero(v_diff)
         e_vals = np.maximum(boundary[ys, xs], boundary[ys + 1, xs])
-        for a, b, e in zip(v_a[ys, xs].tolist(), v_b[ys, xs].tolist(), e_vals.tolist()):
+        for a, b, e in zip(
+            v_a[ys, xs].tolist(), v_b[ys, xs].tolist(), e_vals.tolist(), strict=True
+        ):
             key = (a, b) if a < b else (b, a)
             pair_energy.setdefault(key, []).append(e)
 
     areas = np.bincount(inst.ravel(), minlength=max_id + 1)
     for (a, b), vals in pair_energy.items():
-        if merge_boundary_threshold > 0.0 and float(np.mean(vals)) < merge_boundary_threshold:
-            union(a, b)
-        elif areas[a] < min_size or areas[b] < min_size:
+        weak = merge_boundary_threshold > 0.0 and float(np.mean(vals)) < merge_boundary_threshold
+        if weak or areas[a] < min_size or areas[b] < min_size:
             union(a, b)
 
     lut = np.zeros(max_id + 1, dtype=np.int32)

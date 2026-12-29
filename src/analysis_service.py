@@ -50,7 +50,9 @@ PANNUKE_FOLD3_BENCHMARK: dict[str, object] = {
     "dice": 0.8417,
     "aji_plus": 0.6850,
     "detection_f1": 0.7732,
-    "disclaimer": "Historical held-out validation benchmark only; not per-slide diagnostic accuracy.",
+    "disclaimer": (
+        "Historical held-out validation benchmark only; not per-slide diagnostic accuracy."
+    ),
 }
 
 
@@ -261,7 +263,9 @@ def perform_analysis(
             "circularity": round(
                 min(
                     1.0,
-                    float(4.0 * np.pi * row["area_px"] / max(float(row["perimeter_px"]) ** 2, 1e-6)),
+                    float(
+                        4.0 * np.pi * row["area_px"] / max(float(row["perimeter_px"]) ** 2, 1e-6)
+                    ),
                 ),
                 4,
             ),
@@ -290,7 +294,9 @@ def perform_analysis(
             fg_mask = instances_arr > 0
 
             neo_prob_map = np.where(fg_mask, fg_norm[0], 0.0)
-            entropy_map = -np.sum(fg_norm * np.log(np.clip(fg_norm, 1e-7, 1.0)), axis=0) / np.log(5.0)
+            entropy_map = (
+                -np.sum(fg_norm * np.log(np.clip(fg_norm, 1e-7, 1.0)), axis=0) / np.log(5.0)
+            )
             entropy_map = np.where(fg_mask, np.clip(entropy_map, 0.0, 1.0), 0.0)
 
             images_payload["type_confidence"] = encode_png(
@@ -363,7 +369,9 @@ def perform_analysis(
             triage_candidates.sort(key=lambda item: item[0])
 
             xai_payload = {
-                "regulatory_notice": "For Research Use Only. Not for use in primary clinical diagnosis.",
+                "regulatory_notice": (
+                    "For Research Use Only. Not for use in primary clinical diagnosis."
+                ),
                 "neoplastic_count": neo_count,
                 "neoplastic_count_pct": round((neo_count / count) * 100.0, 2) if count else 0.0,
                 "neoplastic_area_pct": round((type_areas["1"] / total_area) * 100.0, 2)

@@ -77,7 +77,7 @@ def compute_type_class_weights(
     counts = np.zeros(num_classes, dtype=np.float64)
     for idx in train_ids:
         vals, cnts = np.unique(instance_types[int(idx)], return_counts=True)
-        for v, c in zip(vals, cnts):
+        for v, c in zip(vals, cnts, strict=True):
             v_int = int(v)
             if 0 <= v_int < num_classes:
                 counts[v_int] += float(c)

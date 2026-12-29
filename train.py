@@ -19,7 +19,11 @@ from src.training.trainer import Trainer  # noqa: E402
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Train Attn-Dist-Net on prepared PanNuke arrays")
     parser.add_argument("--resume", type=Path, help="Checkpoint to resume, usually last_model.pt")
-    parser.add_argument("--init-from", type=Path, help="Warm-start model weights from a checkpoint with fresh optimizer/schedule")
+    parser.add_argument(
+        "--init-from",
+        type=Path,
+        help="Warm-start model weights from a checkpoint with fresh optimizer/schedule",
+    )
     parser.add_argument("--type-loss-weight", type=float, default=None)
     parser.add_argument("--class-weighted-type-loss", action="store_true")
     parser.add_argument("--epochs", type=int, default=150)

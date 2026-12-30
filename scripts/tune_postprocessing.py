@@ -22,6 +22,7 @@ from src.inference import (
     postprocess_hover_instances,
     postprocess_instances,
 )
+from src.models.factory import is_hover_model_name
 from src.training.data import official_fold_split
 from src.utils.metrics import calculate_instance_metrics, calculate_metrics
 
@@ -104,7 +105,7 @@ def is_hover_checkpoint(checkpoint_path: Path) -> bool:
     saved_config = payload.get("config", {})
     model_contract = payload.get("model_contract", {})
     model_name = model_contract.get("model_name", saved_config.get("model_name", "attn-dist"))
-    return str(model_name) == "hover-attn-dist"
+    return is_hover_model_name(str(model_name))
 
 
 def cache_identity(
@@ -186,7 +187,7 @@ def build_prediction_cache(
     )
     np.save(cache_dir / "indices.npy", validation_ids)
     engine = AttnDistInference.from_checkpoint(checkpoint, select_device())
-    batch_size = 8
+    batch_size = 4
     for offset in tqdm(range(0, len(validation_ids), batch_size), desc="validation inference"):
         chunk_ids = validation_ids[offset : offset + batch_size]
         predictions = engine.predict_maps_batch(

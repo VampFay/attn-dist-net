@@ -1,0 +1,1026 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Attn-Dist-Net v4 · Optical Telemetry Console</title>
+<style>
+  :root {
+    --void: #06070a;
+    --carbon: #0c0e14;
+    --elevated: #11141d;
+    --hairline: rgba(255, 255, 255, 0.075);
+    --hairline-strong: rgba(255, 255, 255, 0.15);
+    --specular: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    --ink: #f4f6fa;
+    --ink-2: #8d96a8;
+    --ink-3: #555e70;
+    --indigo: #6366f1;
+    --indigo-soft: rgba(99, 102, 241, 0.16);
+    --eosin: #f43f5e;
+    --eosin-soft: rgba(244, 63, 94, 0.14);
+    --mint: #10b981;
+    --mint-soft: rgba(16, 185, 129, 0.14);
+    --amber: #f59e0b;
+    --amber-soft: rgba(245, 158, 11, 0.14);
+    --display: "Space Grotesk", -apple-system, BlinkMacSystemFont, "SF Pro Display", sans-serif;
+    --mono: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+    --ease: cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    background-color: var(--void);
+    background-image:
+      radial-gradient(ellipse 70% 45% at 50% -10%, rgba(99, 102, 241, 0.09), transparent 70%),
+      radial-gradient(circle at 1px 1px, rgba(255, 255, 255, 0.032) 1px, transparent 0);
+    background-size: 100% 100%, 24px 24px;
+    color: var(--ink);
+    font-family: var(--display);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* Sticky 48px Telemetry Rail */
+  .rail {
+    position: sticky;
+    top: 0;
+    z-index: 40;
+    height: 48px;
+    padding: 0 20px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    background: rgba(6, 7, 10, 0.86);
+    backdrop-filter: blur(14px);
+    border-bottom: 1px solid var(--hairline);
+  }
+  .rail-left, .rail-right { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .brand-mark {
+    width: 24px; height: 24px; border-radius: 6px;
+    background: linear-gradient(135deg, var(--indigo), var(--eosin));
+    display: grid; place-items: center;
+    box-shadow: 0 0 18px rgba(99, 102, 241, 0.35);
+    flex-shrink: 0;
+  }
+  .brand-mark svg { width: 14px; height: 14px; stroke: #fff; fill: none; stroke-width: 2; }
+  .brand-title { font-size: 13.5px; font-weight: 600; letter-spacing: -0.02em; white-space: nowrap; }
+  .brand-spec {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--ink-2);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 24px;
+    padding: 0 9px;
+    border-radius: 999px;
+    border: 1px solid var(--hairline);
+    background: var(--carbon);
+    font-family: var(--mono);
+    font-size: 10.5px;
+    font-variant-numeric: tabular-nums;
+    color: var(--ink-2);
+    white-space: nowrap;
+    transition: border-color 180ms var(--ease), color 180ms var(--ease), box-shadow 180ms var(--ease);
+  }
+  .pill.live { border-color: rgba(16, 185, 129, 0.35); color: var(--mint); background: var(--mint-soft); }
+  .pill.warn { border-color: rgba(245, 158, 11, 0.4); color: var(--amber); background: var(--amber-soft); }
+  .pill.hot { border-color: rgba(244, 63, 94, 0.45); color: var(--eosin); background: var(--eosin-soft); }
+  .pill.indigo { border-color: rgba(99, 102, 241, 0.4); color: #a5b4fc; background: var(--indigo-soft); }
+  .pill.flash { box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.25); }
+  .dot-live {
+    width: 6px; height: 6px; border-radius: 50%; background: currentColor;
+    box-shadow: 0 0 8px currentColor;
+    animation: beat 1.8s ease-in-out infinite;
+  }
+  @keyframes beat { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.4; transform: scale(0.8); } }
+
+  /* Full-bleed 3px progress hairline */
+  .progress-hairline {
+    position: sticky;
+    top: 48px;
+    z-index: 39;
+    height: 3px;
+    background: rgba(255, 255, 255, 0.04);
+    overflow: hidden;
+  }
+  .progress-hairline-fill {
+    height: 100%;
+    width: 0%;
+    background: linear-gradient(90deg, var(--indigo), var(--eosin), var(--mint));
+    box-shadow: 0 0 12px rgba(99, 102, 241, 0.65);
+    transition: width 320ms var(--ease);
+  }
+
+  /* Main Bento Container */
+  .shell {
+    max-width: 1520px;
+    margin: 0 auto;
+    padding: 16px 20px 44px;
+    display: grid;
+    gap: 12px;
+  }
+  .panel {
+    background: var(--carbon);
+    border: 1px solid var(--hairline);
+    border-radius: 12px;
+    box-shadow: var(--specular);
+    overflow: hidden;
+    animation: rise 360ms var(--ease) both;
+  }
+  @keyframes rise {
+    from { opacity: 0; transform: translateY(8px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+  .panel-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 11px 16px;
+    border-bottom: 1px solid var(--hairline);
+    background: rgba(255, 255, 255, 0.015);
+  }
+  .panel-title {
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--ink-2);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .panel-body { padding: 14px 16px; }
+
+  /* Hero 62% / 38% Split */
+  .hero-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1.55fr) minmax(360px, 1fr);
+    gap: 12px;
+  }
+  @media (max-width: 1120px) { .hero-grid { grid-template-columns: 1fr; } }
+
+  /* Microscope Stage */
+  .stage-wrap {
+    position: relative;
+    border-radius: 8px;
+    border: 1px solid var(--hairline);
+    background: #040508;
+    min-height: 270px;
+    overflow: hidden;
+    display: grid;
+    place-items: center;
+  }
+  .stage-img {
+    width: 100%;
+    height: auto;
+    display: block;
+    user-select: none;
+    -webkit-user-drag: none;
+  }
+  .curtain-overlay {
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+    pointer-events: none;
+    display: none;
+  }
+  .curtain-overlay img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .curtain-handle {
+    position: absolute;
+    top: 0; bottom: 0;
+    width: 2px;
+    background: var(--mint);
+    box-shadow: 0 0 12px rgba(16, 185, 129, 0.9);
+    cursor: ew-resize;
+    display: none;
+    z-index: 10;
+  }
+  .curtain-knob {
+    position: absolute;
+    top: 50%; left: 50%;
+    transform: translate(-50%, -50%);
+    width: 26px; height: 26px;
+    border-radius: 50%;
+    background: var(--carbon);
+    border: 1.5px solid var(--mint);
+    color: var(--mint);
+    font-family: var(--mono);
+    font-size: 11px;
+    display: grid;
+    place-items: center;
+  }
+
+  /* Optical Reticle Standby State */
+  .reticle {
+    position: relative;
+    width: 100%;
+    min-height: 270px;
+    display: grid;
+    place-items: center;
+    background:
+      radial-gradient(circle at center, rgba(99, 102, 241, 0.08), transparent 62%),
+      linear-gradient(to right, rgba(255,255,255,0.03) 1px, transparent 1px),
+      linear-gradient(to bottom, rgba(255,255,255,0.03) 1px, transparent 1px);
+    background-size: 100% 100%, 32px 32px, 32px 32px;
+    overflow: hidden;
+  }
+  .scanline {
+    position: absolute;
+    left: 0; right: 0; height: 2px;
+    background: linear-gradient(90deg, transparent, var(--indigo), var(--eosin), transparent);
+    opacity: 0.7;
+    animation: scan 3.4s ease-in-out infinite;
+  }
+  @keyframes scan { 0% { top: 8%; } 50% { top: 92%; } 100% { top: 8%; } }
+  .reticle-core {
+    text-align: center;
+    display: grid;
+    gap: 6px;
+    padding: 16px 24px;
+    border-radius: 10px;
+    background: rgba(6, 7, 10, 0.78);
+    border: 1px solid var(--hairline);
+    backdrop-filter: blur(8px);
+  }
+  .reticle-title { font-size: 13px; font-weight: 600; color: var(--ink); }
+  .reticle-sub { font-family: var(--mono); font-size: 11px; color: var(--ink-2); }
+
+  /* Controls */
+  .controls-bar {
+    margin-top: 12px;
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .btn {
+    height: 28px;
+    padding: 0 11px;
+    border-radius: 7px;
+    border: 1px solid var(--hairline);
+    background: var(--elevated);
+    color: var(--ink);
+    font-family: var(--mono);
+    font-size: 11px;
+    cursor: pointer;
+    transition: border-color 140ms var(--ease), background 140ms var(--ease), transform 120ms var(--ease);
+  }
+  .btn:hover { border-color: var(--hairline-strong); background: #171b27; }
+  .btn:active { transform: scale(0.97); }
+  .btn.active { border-color: rgba(99, 102, 241, 0.6); background: var(--indigo-soft); color: #c7d2fe; }
+  input[type="range"] {
+    flex: 1;
+    min-width: 140px;
+    accent-color: var(--indigo);
+    cursor: pointer;
+  }
+  .class-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    font-family: var(--mono);
+    font-size: 10.5px;
+    color: var(--ink-2);
+  }
+  .class-bar span { display: inline-flex; align-items: center; gap: 5px; }
+  .swatch { width: 8px; height: 8px; border-radius: 2px; display: inline-block; }
+
+  /* Right Column: Intelligence Core */
+  .intel-stack { display: grid; gap: 12px; align-content: start; }
+  .gauge-row {
+    display: grid;
+    grid-template-columns: 124px 1fr;
+    gap: 14px;
+    align-items: center;
+  }
+  .ring-wrap { position: relative; width: 124px; height: 124px; }
+  .ring-wrap svg { width: 124px; height: 124px; transform: rotate(-90deg); }
+  .ring-bg { fill: none; stroke: rgba(255, 255, 255, 0.07); stroke-width: 8; }
+  .ring-fg {
+    fill: none;
+    stroke: url(#intelGrad);
+    stroke-width: 8;
+    stroke-linecap: round;
+    stroke-dasharray: 314.16;
+    stroke-dashoffset: 314.16;
+    transition: stroke-dashoffset 520ms var(--ease);
+  }
+  .ring-center {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-content: center;
+    text-align: center;
+  }
+  .ring-val {
+    font-family: var(--mono);
+    font-size: 22px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -0.03em;
+  }
+  .ring-lbl { font-family: var(--mono); font-size: 9.5px; color: var(--ink-2); text-transform: uppercase; letter-spacing: 0.08em; }
+
+  .kpi-2x2 {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .kpi-cell {
+    padding: 10px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--hairline);
+    background: rgba(255, 255, 255, 0.018);
+    display: grid;
+    gap: 3px;
+  }
+  .kpi-k { font-family: var(--mono); font-size: 10px; color: var(--ink-3); text-transform: uppercase; letter-spacing: 0.06em; }
+  .kpi-v { font-family: var(--mono); font-size: 18px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .kpi-s { font-family: var(--mono); font-size: 10px; color: var(--ink-2); }
+
+  /* 60fps Oscilloscope */
+  .scope-box {
+    border-radius: 8px;
+    border: 1px solid var(--hairline);
+    background: #06080d;
+    padding: 10px 12px 8px;
+    display: grid;
+    gap: 6px;
+  }
+  .scope-head { display: flex; justify-content: space-between; font-family: var(--mono); font-size: 10.5px; color: var(--ink-2); }
+  canvas.scope { width: 100%; height: 92px; display: block; }
+
+  /* Analytical Charts */
+  .charts-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+  }
+  @media (max-width: 960px) { .charts-grid { grid-template-columns: 1fr; } }
+  .legend { display: flex; flex-wrap: wrap; gap: 10px; font-family: var(--mono); font-size: 10.5px; color: var(--ink-2); }
+  .legend-btn {
+    display: inline-flex; align-items: center; gap: 5px; cursor: pointer; user-select: none;
+    transition: opacity 150ms var(--ease);
+  }
+  .legend-btn.off { opacity: 0.3; }
+  svg.chart { width: 100%; height: 220px; display: block; overflow: visible; }
+
+  /* Ledger */
+  .table-wrap { max-height: 240px; overflow: auto; }
+  table { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+  th, td { padding: 7px 12px; text-align: right; border-bottom: 1px solid rgba(255,255,255,0.045); }
+  th { position: sticky; top: 0; background: #0a0c12; color: var(--ink-3); font-size: 10px; text-transform: uppercase; letter-spacing: 0.06em; }
+  td:first-child, th:first-child { text-align: left; }
+  tr.best-row { background: rgba(16, 185, 129, 0.07); }
+  tr:hover td { background: rgba(255, 255, 255, 0.02); }
+
+  /* Floating Crosshair Tooltip */
+  .tooltip {
+    position: fixed;
+    pointer-events: none;
+    background: rgba(12, 14, 20, 0.94);
+    border: 1px solid var(--hairline-strong);
+    backdrop-filter: blur(10px);
+    border-radius: 8px;
+    padding: 8px 10px;
+    font-family: var(--mono);
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    color: var(--ink);
+    display: none;
+    z-index: 80;
+    box-shadow: 0 12px 28px rgba(0, 0, 0, 0.55);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
+  }
+</style>
+</head>
+<body>
+<header class="rail">
+  <div class="rail-left">
+    <div class="brand-mark" aria-hidden="true">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="5"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/></svg>
+    </div>
+    <span class="brand-title">Attn-Dist-Net v4</span>
+    <span id="modelSpec" class="brand-spec">awaiting telemetry stream…</span>
+  </div>
+  <div class="rail-right">
+    <span id="transportPill" class="pill indigo"><i class="dot-live"></i><span id="transportText">WS CONNECTING</span></span>
+    <span id="statusPill" class="pill">IDLE</span>
+    <span id="encoderPill" class="pill">ENC --</span>
+    <span id="thermalPill" class="pill live">M4 NOMINAL</span>
+    <span id="speedPill" class="pill">-- img/s</span>
+    <span id="etaPill" class="pill">ETA --</span>
+  </div>
+</header>
+<div class="progress-hairline"><div id="progressBar" class="progress-hairline-fill"></div></div>
+
+<main class="shell">
+  <section class="hero-grid">
+    <!-- Left: Live Microscope Stage -->
+    <article class="panel" style="animation-delay: 20ms">
+      <div class="panel-head">
+        <div class="panel-title">Optical Evolution Stage · Fixed PanNuke Patch</div>
+        <div class="class-bar">
+          <span><i class="swatch" style="background:rgb(200,0,0)"></i>Neoplastic</span>
+          <span><i class="swatch" style="background:rgb(0,180,0)"></i>Inflammatory</span>
+          <span><i class="swatch" style="background:rgb(0,100,220)"></i>Connective</span>
+          <span><i class="swatch" style="background:rgb(160,160,0)"></i>Dead</span>
+          <span><i class="swatch" style="background:rgb(180,0,180)"></i>Epithelial</span>
+        </div>
+      </div>
+      <div class="panel-body">
+        <div id="stageWrap" class="stage-wrap">
+          <div id="reticle" class="reticle">
+            <div class="scanline"></div>
+            <div class="reticle-core">
+              <div id="reticleTitle" class="reticle-title">Optical Stage Armed</div>
+              <div id="reticleSub" class="reticle-sub">4-channel H&amp;E / GT / 5-Class Pred / HV Field renders after Epoch 1</div>
+            </div>
+          </div>
+          <img id="stageImg" class="stage-img" alt="Live nuclei evolution" style="display:none" />
+          <div id="curtainOverlay" class="curtain-overlay">
+            <img id="curtainBaseImg" alt="Epoch 1 baseline" />
+          </div>
+          <div id="curtainHandle" class="curtain-handle"><div class="curtain-knob">⇄</div></div>
+        </div>
+        <div class="controls-bar">
+          <button id="playBtn" class="btn" type="button">▶ Timelapse</button>
+          <button id="curtainBtn" class="btn" type="button">⇄ Wipe Ep 1 vs Now</button>
+          <button id="followBtn" class="btn active" type="button">● Live</button>
+          <input id="epochSlider" type="range" min="0" max="0" value="0" />
+          <span id="snapLabel" class="brand-spec">0 snapshots</span>
+        </div>
+      </div>
+    </article>
+
+    <!-- Right: Intelligence Core & Oscilloscope -->
+    <div class="intel-stack">
+      <article class="panel" style="animation-delay: 65ms">
+        <div class="panel-head">
+          <div class="panel-title">Intelligence Core</div>
+          <span id="epochStepMeta" class="brand-spec">Ep 0/0 · Step 0/0</span>
+        </div>
+        <div class="panel-body" style="display:grid; gap:12px;">
+          <div class="gauge-row">
+            <div class="ring-wrap">
+              <svg viewBox="0 0 120 120">
+                <defs>
+                  <linearGradient id="intelGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+                    <stop offset="0%" stop-color="#6366f1"/>
+                    <stop offset="55%" stop-color="#f43f5e"/>
+                    <stop offset="100%" stop-color="#10b981"/>
+                  </linearGradient>
+                </defs>
+                <circle class="ring-bg" cx="60" cy="60" r="50"/>
+                <circle id="intelRing" class="ring-fg" cx="60" cy="60" r="50"/>
+              </svg>
+              <div class="ring-center">
+                <div id="ringVal" class="ring-val">--</div>
+                <div class="ring-lbl">Combined</div>
+              </div>
+            </div>
+            <div class="kpi-2x2">
+              <div class="kpi-cell">
+                <div class="kpi-k">Tissue bPQ</div>
+                <div id="kBpq" class="kpi-v" style="color:var(--mint)">--</div>
+                <div id="kBpqSub" class="kpi-s">v2 cal 0.6029</div>
+              </div>
+              <div class="kpi-cell">
+                <div class="kpi-k">5-Class mPQ</div>
+                <div id="kMpq" class="kpi-v" style="color:#a5b4fc">--</div>
+                <div id="kMpqSub" class="kpi-s">best --</div>
+              </div>
+              <div class="kpi-cell">
+                <div class="kpi-k">Val Dice</div>
+                <div id="kDice" class="kpi-v" style="color:var(--amber)">--</div>
+                <div id="kIouSub" class="kpi-s">IoU --</div>
+              </div>
+              <div class="kpi-cell">
+                <div class="kpi-k">Best Ckpt</div>
+                <div id="kBestEp" class="kpi-v">--</div>
+                <div id="kElapsed" class="kpi-s">elapsed --</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="scope-box">
+            <div class="scope-head">
+              <span>LIVE STEP-LOSS OSCILLOSCOPE</span>
+              <span id="scopeReadout" style="color:var(--ink)">loss -- · lr --</span>
+            </div>
+            <canvas id="scopeCanvas" class="scope" width="520" height="92"></canvas>
+          </div>
+        </div>
+      </article>
+    </div>
+  </section>
+
+  <!-- Analytical Charts -->
+  <section class="charts-grid">
+    <article class="panel" style="animation-delay: 110ms">
+      <div class="panel-head">
+        <div class="panel-title">Intelligence Trajectory (bPQ · mPQ · Dice · IoU)</div>
+        <div id="intelLegend" class="legend"></div>
+      </div>
+      <div class="panel-body">
+        <svg id="intelChart" class="chart" viewBox="0 0 640 220"></svg>
+      </div>
+    </article>
+    <article class="panel" style="animation-delay: 155ms">
+      <div class="panel-head">
+        <div class="panel-title">Loss Decomposition (Total · NP · HV/MSGE)</div>
+        <div id="lossLegend" class="legend"></div>
+      </div>
+      <div class="panel-body">
+        <svg id="lossChart" class="chart" viewBox="0 0 640 220"></svg>
+      </div>
+    </article>
+  </section>
+
+  <!-- Epoch Ledger -->
+  <article class="panel" style="animation-delay: 200ms">
+    <div class="panel-head">
+      <div class="panel-title">Epoch Telemetry Ledger</div>
+      <span id="ledgerCount" class="brand-spec">0 epochs</span>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Epoch</th><th>Train</th><th>Val</th><th>Dice</th><th>IoU</th>
+            <th>PQ</th><th>bPQ</th><th>mPQ</th><th>LR</th>
+          </tr>
+        </thead>
+        <tbody id="ledgerBody"></tbody>
+      </table>
+    </div>
+  </article>
+</main>
+<div id="tooltip" class="tooltip"></div>
+
+<script>
+const app = {
+  data: null,
+  hidden: new Set(),
+  follow: true,
+  curtain: false,
+  curtainPct: 50,
+  playing: false,
+  timer: null,
+  snapIdx: 0,
+  tweens: new Map(),
+};
+
+function fmt(v, d = 4) {
+  return (v === null || v === undefined || Number.isNaN(Number(v))) ? "--" : Number(v).toFixed(d);
+}
+function fmtTime(sec) {
+  if (sec === null || sec === undefined || !Number.isFinite(sec)) return "--";
+  const s = Math.max(0, Math.round(sec));
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
+  return h > 0 ? `${h}h ${m}m` : m > 0 ? `${m}m ${r}s` : `${r}s`;
+}
+
+function tweenNumber(id, target, digits = 4) {
+  const el = document.getElementById(id);
+  if (target === null || target === undefined || !Number.isFinite(Number(target))) {
+    el.textContent = "--";
+    return;
+  }
+  const to = Number(target);
+  const from = app.tweens.has(id) ? app.tweens.get(id) : to;
+  app.tweens.set(id, to);
+  const start = performance.now();
+  const dur = 260;
+  function tick(now) {
+    const t = Math.min(1, (now - start) / dur);
+    const eased = 1 - Math.pow(1 - t, 3);
+    el.textContent = (from + (to - from) * eased).toFixed(digits);
+    if (t < 1) requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
+}
+
+function drawOscilloscope(steps) {
+  const canvas = document.getElementById("scopeCanvas");
+  const dpr = window.devicePixelRatio || 1;
+  const w = canvas.clientWidth || 520, h = canvas.clientHeight || 92;
+  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+  }
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+
+  // Subtle horizontal grid
+  ctx.strokeStyle = "rgba(255,255,255,0.05)";
+  ctx.lineWidth = 1;
+  for (let i = 1; i <= 3; i++) {
+    const y = (h / 4) * i;
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
+  }
+  if (!steps || steps.length < 2) {
+    ctx.fillStyle = "#555e70";
+    ctx.font = "11px JetBrains Mono, SF Mono, monospace";
+    ctx.fillText("awaiting live optimizer steps…", 10, h / 2 + 4);
+    return;
+  }
+  const vals = steps.map(s => Number(s.loss)).filter(Number.isFinite);
+  if (vals.length < 2) return;
+  const lo = Math.min(...vals), hi = Math.max(...vals);
+  const span = Math.max(hi - lo, 1e-4);
+  const padY = 10;
+  const px = i => (i / (vals.length - 1)) * (w - 8) + 4;
+  const py = v => h - padY - ((v - lo) / span) * (h - padY * 2);
+
+  const grad = ctx.createLinearGradient(0, 0, w, 0);
+  grad.addColorStop(0, "#6366f1");
+  grad.addColorStop(0.65, "#f43f5e");
+  grad.addColorStop(1, "#10b981");
+
+  const area = ctx.createLinearGradient(0, 0, 0, h);
+  area.addColorStop(0, "rgba(99, 102, 241, 0.22)");
+  area.addColorStop(1, "rgba(99, 102, 241, 0.0)");
+
+  ctx.beginPath();
+  ctx.moveTo(px(0), py(vals[0]));
+  for (let i = 1; i < vals.length; i++) ctx.lineTo(px(i), py(vals[i]));
+  ctx.strokeStyle = grad;
+  ctx.lineWidth = 1.8;
+  ctx.stroke();
+
+  ctx.lineTo(px(vals.length - 1), h);
+  ctx.lineTo(px(0), h);
+  ctx.closePath();
+  ctx.fillStyle = area;
+  ctx.fill();
+
+  // Glowing head pulse
+  const lx = px(vals.length - 1), ly = py(vals[vals.length - 1]);
+  ctx.beginPath();
+  ctx.arc(lx, ly, 3.2, 0, Math.PI * 2);
+  ctx.fillStyle = "#10b981";
+  ctx.shadowColor = "#10b981";
+  ctx.shadowBlur = 10;
+  ctx.fill();
+  ctx.shadowBlur = 0;
+}
+
+function drawSvgChart(svgId, legendId, series, xVals, refs = [], fixedY = null) {
+  const svg = document.getElementById(svgId);
+  const legend = document.getElementById(legendId);
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const svgEl = (tag, attrs, text) => {
+    const node = document.createElementNS(SVG_NS, tag);
+    Object.entries(attrs).forEach(([k, v]) => node.setAttribute(k, String(v)));
+    if (text !== undefined) node.textContent = String(text);
+    return node;
+  };
+
+  legend.replaceChildren();
+  series.forEach(s => {
+    const el = document.createElement("span");
+    el.className = "legend-btn" + (app.hidden.has(s.k) ? " off" : "");
+    const swatch = document.createElement("i");
+    swatch.className = "swatch";
+    swatch.style.background = s.c;
+    el.appendChild(swatch);
+    el.appendChild(document.createTextNode(s.l));
+    el.onclick = () => {
+      app.hidden.has(s.k) ? app.hidden.delete(s.k) : app.hidden.add(s.k);
+      if (app.data) render(app.data);
+    };
+    legend.appendChild(el);
+  });
+
+  const W = 640, H = 220, p = { l: 42, r: 14, t: 10, b: 24 };
+  const pw = W - p.l - p.r, ph = H - p.t - p.b;
+  const active = series.filter(s => !app.hidden.has(s.k));
+  const ys = [];
+  active.forEach(s => s.v.forEach(v => { if (v !== null && Number.isFinite(v)) ys.push(v); }));
+  refs.forEach(r => ys.push(r.y));
+
+  if (!xVals.length || !ys.length) {
+    svg.replaceChildren(
+      svgEl("line", { x1: p.l, y1: H - p.b, x2: W - p.r, y2: H - p.b, stroke: "rgba(255,255,255,0.08)" }),
+      svgEl("text", { x: 320, y: 114, "text-anchor": "middle", fill: "#555e70", "font-size": 11, "font-family": "JetBrains Mono, monospace" }, "telemetry armed — curve plots on Epoch 1 completion"),
+    );
+    return;
+  }
+
+  let y0 = fixedY ? fixedY[0] : Math.min(...ys);
+  let y1 = fixedY ? fixedY[1] : Math.max(...ys);
+  if (y1 - y0 < 1e-5) { y0 -= 0.1; y1 += 0.1; }
+  const yPad = fixedY ? 0 : (y1 - y0) * 0.08;
+  y0 = fixedY ? y0 : Math.max(0, y0 - yPad);
+  y1 = y1 + yPad;
+
+  const x0 = xVals[0], x1 = Math.max(xVals[xVals.length - 1], x0 + 1);
+  const sx = x => p.l + ((x - x0) / (x1 - x0)) * pw;
+  const sy = y => p.t + ph - ((y - y0) / (y1 - y0)) * ph;
+
+  const frag = document.createDocumentFragment();
+  for (let i = 0; i <= 4; i++) {
+    const v = y0 + (i / 4) * (y1 - y0), y = sy(v);
+    frag.appendChild(svgEl("line", { x1: p.l, y1: y, x2: W - p.r, y2: y, stroke: "rgba(255,255,255,0.05)" }));
+    frag.appendChild(svgEl("text", { x: p.l - 6, y: y + 3.5, "text-anchor": "end", fill: "#555e70", "font-size": 9.5, "font-family": "JetBrains Mono, monospace" }, v.toFixed(2)));
+  }
+  refs.forEach(r => {
+    const y = sy(r.y);
+    if (y >= p.t && y <= H - p.b) {
+      frag.appendChild(svgEl("line", { x1: p.l, y1: y, x2: W - p.r, y2: y, stroke: r.c, "stroke-dasharray": "3 4", opacity: 0.6 }));
+      frag.appendChild(svgEl("text", { x: W - p.r - 4, y: y - 4, "text-anchor": "end", fill: r.c, "font-size": 9.5, "font-family": "JetBrains Mono, monospace" }, r.l));
+    }
+  });
+  active.forEach(s => {
+    const pts = [];
+    for (let i = 0; i < xVals.length; i++) {
+      if (s.v[i] !== null && Number.isFinite(s.v[i])) pts.push(`${sx(xVals[i]).toFixed(1)},${sy(s.v[i]).toFixed(1)}`);
+    }
+    if (pts.length >= 2) frag.appendChild(svgEl("polyline", { fill: "none", stroke: s.c, "stroke-width": 2, points: pts.join(" ") }));
+    if (pts.length >= 1) {
+      const [cx, cy] = pts[pts.length - 1].split(",");
+      frag.appendChild(svgEl("circle", { cx, cy, r: 3.2, fill: s.c }));
+    }
+  });
+  const xhairEl = svgEl("line", { id: `${svgId}-xhair`, x1: -10, y1: p.t, x2: -10, y2: H - p.b, stroke: "rgba(255,255,255,0.22)", "stroke-dasharray": "2 3" });
+  xhairEl.style.display = "none";
+  frag.appendChild(xhairEl);
+  frag.appendChild(svgEl("text", { x: p.l, y: H - 5, fill: "#555e70", "font-size": 9.5, "font-family": "JetBrains Mono, monospace" }, `Ep ${x0}`));
+  frag.appendChild(svgEl("text", { x: W - p.r, y: H - 5, "text-anchor": "end", fill: "#555e70", "font-size": 9.5, "font-family": "JetBrains Mono, monospace" }, `Ep ${xVals[xVals.length - 1]}`));
+  svg.replaceChildren(frag);
+
+  const xhair = document.getElementById(`${svgId}-xhair`);
+  const tip = document.getElementById("tooltip");
+  svg.onmousemove = e => {
+    const rect = svg.getBoundingClientRect();
+    const rx = ((e.clientX - rect.left) / rect.width) * W;
+    const ratio = Math.max(0, Math.min(1, (rx - p.l) / pw));
+    const idx = Math.round(ratio * (xVals.length - 1));
+    const cx = sx(xVals[idx]);
+    xhair.setAttribute("x1", cx); xhair.setAttribute("x2", cx); xhair.style.display = "block";
+    tip.replaceChildren();
+    const head = document.createElement("div");
+    head.style.color = "#8d96a8";
+    head.style.marginBottom = "3px";
+    head.textContent = `EPOCH ${xVals[idx]}`;
+    tip.appendChild(head);
+    active.forEach(s => {
+      const row = document.createElement("div");
+      const dot = document.createElement("span");
+      dot.style.color = s.c;
+      dot.textContent = `● ${s.l}:`;
+      row.appendChild(dot);
+      row.appendChild(document.createTextNode(` ${fmt(s.v[idx], 4)}`));
+      tip.appendChild(row);
+    });
+    tip.style.display = "block";
+    tip.style.left = `${Math.min(e.clientX + 14, window.innerWidth - 190)}px`;
+    tip.style.top = `${e.clientY - 12}px`;
+  };
+  svg.onmouseleave = () => { xhair.style.display = "none"; tip.style.display = "none"; };
+}
+
+function updateCurtainGeometry() {
+  const overlay = document.getElementById("curtainOverlay");
+  const handle = document.getElementById("curtainHandle");
+  overlay.style.clipPath = `inset(0 ${100 - app.curtainPct}% 0 0)`;
+  handle.style.left = `${app.curtainPct}%`;
+}
+
+function updateStage(snaps, live) {
+  const reticle = document.getElementById("reticle");
+  const img = document.getElementById("stageImg");
+  const overlay = document.getElementById("curtainOverlay");
+  const baseImg = document.getElementById("curtainBaseImg");
+  const handle = document.getElementById("curtainHandle");
+  const slider = document.getElementById("epochSlider");
+  const label = document.getElementById("snapLabel");
+
+  if (!snaps || !snaps.length) {
+    reticle.style.display = "grid";
+    img.style.display = "none";
+    overlay.style.display = "none";
+    handle.style.display = "none";
+    const st = (live.status || "idle").toUpperCase();
+    document.getElementById("reticleTitle").textContent =
+      st === "TRAINING" ? `Acquiring Epoch ${live.current_epoch || 1} · Step ${live.step || 0}/${live.total_steps || 0}` : "Optical Stage Armed";
+    label.textContent = "0 snapshots";
+    return;
+  }
+
+  reticle.style.display = "none";
+  img.style.display = "block";
+  slider.max = String(snaps.length - 1);
+  if (app.follow && !app.playing) app.snapIdx = snaps.length - 1;
+  app.snapIdx = Math.max(0, Math.min(app.snapIdx, snaps.length - 1));
+  slider.value = String(app.snapIdx);
+  const ep = snaps[app.snapIdx];
+  const latest = snaps[snaps.length - 1];
+  img.src = `/api/snapshots/${ep}?v=${latest}`;
+
+  if (app.curtain && snaps.length > 1) {
+    baseImg.src = `/api/snapshots/${snaps[0]}?v=1`;
+    overlay.style.display = "block";
+    handle.style.display = "block";
+    updateCurtainGeometry();
+    label.textContent = `Wipe: Ep ${snaps[0]} (left) ⇄ Ep ${ep} (right)`;
+  } else {
+    overlay.style.display = "none";
+    handle.style.display = "none";
+    label.textContent = `Epoch ${ep} / ${latest}`;
+  }
+}
+
+function render(payload) {
+  app.data = payload;
+  const live = payload.live || {};
+  const hist = payload.history || [];
+  const snaps = payload.snapshots || [];
+
+  // Transport + Latency Pill
+  const tPill = document.getElementById("transportPill");
+  const tText = document.getElementById("transportText");
+  const modeLabel = payload.transport === "redis-ws" ? "REDIS PUB/SUB" : payload.transport === "ws-file" ? "WS LIVE" : "SSE";
+  const lag = live.published_at_ms ? Math.max(0, Date.now() - Number(live.published_at_ms)) : null;
+  tText.textContent = lag !== null && lag < 60000 ? `${modeLabel} · ${lag}ms` : modeLabel;
+  tPill.classList.add("flash");
+  setTimeout(() => tPill.classList.remove("flash"), 180);
+
+  // Header Specs & Pills
+  document.getElementById("modelSpec").textContent =
+    `${live.model_name || "hover-attn-v4"} · ${live.encoder || "--"} · ${live.device || "--"}`;
+  const st = (live.status || "idle").toUpperCase();
+  const sPill = document.getElementById("statusPill");
+  sPill.textContent = st;
+  sPill.className = "pill " + (st === "TRAINING" ? "live" : st === "COMPLETED" ? "indigo" : "warn");
+
+  const ePill = document.getElementById("encoderPill");
+  ePill.textContent = live.encoder_frozen ? "ENC FROZEN" : "ENC ACTIVE";
+  ePill.className = "pill " + (live.encoder_frozen ? "warn" : "live");
+
+  const thermal = String(live.thermal_state || "nominal").toLowerCase();
+  const thPill = document.getElementById("thermalPill");
+  thPill.textContent = `M4 ${thermal.toUpperCase()}`;
+  thPill.className = "pill " + (thermal === "nominal" ? "live" : thermal === "fair" ? "warn" : "hot");
+
+  document.getElementById("speedPill").textContent = live.samples_per_sec ? `${live.samples_per_sec} img/s` : "-- img/s";
+  document.getElementById("etaPill").textContent = `ETA ${fmtTime(live.eta_seconds)}`;
+
+  // Progress Hairline
+  const totEp = live.epochs || 1, curEp = live.current_epoch || 0;
+  const step = live.step || 0, totSteps = live.total_steps || 0;
+  const pct = Math.min(100, ((Math.max(curEp - 1, 0) + (totSteps ? step / totSteps : 0)) / totEp) * 100);
+  document.getElementById("progressBar").style.width = `${pct.toFixed(1)}%`;
+  document.getElementById("epochStepMeta").textContent = `Ep ${curEp}/${totEp} · Step ${step}/${totSteps}`;
+  document.getElementById("scopeReadout").textContent =
+    `loss ${fmt(live.step_loss, 4)} · lr ${live.learning_rate ? Number(live.learning_rate).toExponential(2) : "--"}`;
+
+  // Intelligence Core & KPIs
+  const latest = hist.length ? hist[hist.length - 1] : null;
+  const best = live.best || {};
+  const bpq = latest ? (latest.validation_bpq || latest.validation_pq) : null;
+  const mpq = latest ? latest.validation_mpq : null;
+  const combined = (bpq !== null && mpq !== null && mpq > 0) ? 0.5 * bpq + 0.5 * mpq : bpq;
+
+  const ringCirc = 314.16;
+  const ringScore = combined !== null && Number.isFinite(combined) ? Math.max(0, Math.min(1, combined)) : 0;
+  document.getElementById("intelRing").style.strokeDashoffset = String(ringCirc * (1 - ringScore));
+  tweenNumber("ringVal", combined, 4);
+  tweenNumber("kBpq", bpq, 4);
+  tweenNumber("kMpq", mpq, 4);
+  tweenNumber("kDice", latest ? latest.validation_dice : null, 4);
+
+  document.getElementById("kBpqSub").textContent =
+    bpq ? `${bpq >= 0.6029 ? "+" : ""}${(bpq - 0.6029).toFixed(4)} vs v2 cal` : "v2 cal 0.6029";
+  document.getElementById("kMpqSub").textContent = `best ${best.mpq >= 0 ? fmt(best.mpq, 4) : "--"}`;
+  document.getElementById("kIouSub").textContent = `IoU ${latest ? fmt(latest.validation_iou, 4) : "--"}`;
+  document.getElementById("kBestEp").textContent = best.best_epoch ? `Ep ${best.best_epoch}` : "--";
+  document.getElementById("kElapsed").textContent = `elapsed ${fmtTime(live.elapsed_seconds)}`;
+
+  drawOscilloscope(live.recent_steps || []);
+  updateStage(snaps, live);
+
+  const epochs = hist.map(r => r.epoch);
+  drawSvgChart("intelChart", "intelLegend", [
+    { k: "bpq", l: "bPQ", c: "#10b981", v: hist.map(r => r.validation_bpq || r.validation_pq) },
+    { k: "mpq", l: "mPQ", c: "#6366f1", v: hist.map(r => r.validation_mpq) },
+    { k: "dice", l: "Dice", c: "#f59e0b", v: hist.map(r => r.validation_dice) },
+    { k: "iou", l: "IoU", c: "#8d96a8", v: hist.map(r => r.validation_iou) },
+  ], epochs, [
+    { y: 0.6029, c: "#f59e0b", l: "v2 Cal (0.603)" },
+    { y: 0.70, c: "#10b981", l: "v4 Target (0.70)" },
+  ], [0, 1]);
+
+  drawSvgChart("lossChart", "lossLegend", [
+    { k: "tl", l: "Train", c: "#6366f1", v: hist.map(r => r.train_loss) },
+    { k: "vl", l: "Val", c: "#f43f5e", v: hist.map(r => r.validation_loss) },
+    { k: "ml", l: "NP Mask", c: "#10b981", v: hist.map(r => r.validation_mask_loss) },
+    { k: "hv", l: "HV/MSGE", c: "#f59e0b", v: hist.map(r => r.validation_distance_loss) },
+  ], epochs);
+
+  document.getElementById("ledgerCount").textContent = `${hist.length} epochs`;
+  const ledgerBody = document.getElementById("ledgerBody");
+  ledgerBody.replaceChildren();
+  hist.slice().reverse().forEach(r => {
+    const isBest = best.best_epoch && r.epoch === best.best_epoch;
+    const tr = document.createElement("tr");
+    if (isBest) tr.className = "best-row";
+    [
+      `${r.epoch}${isBest ? " ★" : ""}`,
+      fmt(r.train_loss),
+      fmt(r.validation_loss),
+      fmt(r.validation_dice),
+      fmt(r.validation_iou),
+      fmt(r.validation_pq),
+      fmt(r.validation_bpq),
+      fmt(r.validation_mpq),
+      Number(r.learning_rate).toExponential(2),
+    ].forEach(val => {
+      const td = document.createElement("td");
+      td.textContent = String(val);
+      tr.appendChild(td);
+    });
+    ledgerBody.appendChild(tr);
+  });
+}
+
+// Interactive Controls
+document.getElementById("epochSlider").oninput = e => {
+  app.follow = false;
+  document.getElementById("followBtn").classList.remove("active");
+  app.snapIdx = Number(e.target.value);
+  if (app.data) updateStage(app.data.snapshots, app.data.live || {});
+};
+document.getElementById("followBtn").onclick = e => {
+  app.follow = !app.follow;
+  e.target.classList.toggle("active", app.follow);
+  if (app.data) updateStage(app.data.snapshots, app.data.live || {});
+};
+document.getElementById("curtainBtn").onclick = e => {
+  app.curtain = !app.curtain;
+  e.target.classList.toggle("active", app.curtain);
+  if (app.data) updateStage(app.data.snapshots, app.data.live || {});
+};
+document.getElementById("playBtn").onclick = e => {
+  app.playing = !app.playing;
+  e.target.textContent = app.playing ? "❚❚ Pause" : "▶ Timelapse";
+  e.target.classList.toggle("active", app.playing);
+  if (app.playing) {
+    app.follow = false;
+    document.getElementById("followBtn").classList.remove("active");
+    app.timer = setInterval(() => {
+      const snaps = (app.data && app.data.snapshots) || [];
+      if (!snaps.length) return;
+      app.snapIdx = (app.snapIdx + 1) % snaps.length;
+      updateStage(snaps, app.data.live || {});
+    }, 550);
+  } else if (app.timer) {
+    clearInterval(app.timer); app.timer = null;
+  }
+};
+
+// Drag-Curtain Pointer Handling
+let dragging = false;
+const stageWrap = document.getElementById("stageWrap");
+document.getElementById("curtainHandle").onpointerdown = () => { dragging = true; };
+window.onpointerup = () => { dragging = false; };
+window.onpointermove = e => {
+  if (!dragging || !app.curtain) return;
+  const r = stageWrap.getBoundingClientRect();
+  app.curtainPct = Math.max(5, Math.min(95, ((e.clientX - r.left) / r.width) * 100));
+  updateCurtainGeometry();
+};
+
+// Ultra-Low-Latency WebSocket with Exponential Backoff
+let backoff = 400;
+function connectWS() {
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  const ws = new WebSocket(`${proto}://${location.host}/ws`);
+  ws.onopen = () => { backoff = 400; };
+  ws.onmessage = ev => {
+    try { render(JSON.parse(ev.data)); } catch (_) {}
+  };
+  ws.onclose = () => {
+    document.getElementById("transportText").textContent = "RECONNECTING…";
+    setTimeout(connectWS, backoff);
+    backoff = Math.min(4000, backoff * 1.6);
+  };
+}
+connectWS();
+</script>
+</body>
+</html>

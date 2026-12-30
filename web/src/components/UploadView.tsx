@@ -171,9 +171,9 @@ export function UploadView({health, healthError, analysisError, onAnalyze, onRef
       initial={{opacity: 0, y: 8}}
       animate={{opacity: 1, y: 0}}
       exit={{opacity: 0}}
-      className="absolute inset-0 flex flex-col gap-5 overflow-y-auto bg-[#090a0c] p-4 lg:flex-row lg:overflow-hidden lg:p-6"
+      className="absolute inset-0 flex flex-col gap-5 overflow-y-auto bg-[#0d0d0f] p-4 lg:flex-row lg:overflow-hidden lg:p-6"
     >
-      <aside className="flex min-w-0 shrink-0 flex-col rounded-lg border border-white/8 bg-[#121317] p-5 shadow-2xl lg:w-[340px] lg:overflow-y-auto">
+      <aside className="flex min-w-0 shrink-0 flex-col rounded-lg border border-white/8 bg-[#141417] p-5 shadow-2xl lg:w-[340px] lg:overflow-y-auto">
         <div className="mb-6 flex items-center justify-between">
           <div><h1 className="text-xl font-bold text-white">Configuration</h1><p className="mt-1 text-xs text-zinc-500">Analysis parameters</p></div>
           <div className="grid h-10 w-10 place-items-center rounded-full border border-white/10 bg-white/5"><Settings className="h-5 w-5 text-zinc-400" /></div>
@@ -294,7 +294,7 @@ export function UploadView({health, healthError, analysisError, onAnalyze, onRef
         </section>
       </aside>
 
-      <section className="relative flex min-h-[480px] min-w-0 flex-1 flex-col overflow-hidden rounded-lg border border-white/8 bg-[#121317] shadow-2xl sm:min-h-[640px] lg:min-h-0">
+      <section className="relative flex min-h-[480px] min-w-0 flex-1 flex-col overflow-hidden rounded-lg border border-white/8 bg-[#141417] shadow-2xl sm:min-h-[640px] lg:min-h-0">
         <div className="pointer-events-none absolute inset-0 opacity-[0.035]" style={{backgroundImage: 'radial-gradient(circle at 2px 2px, white 1px, transparent 0)', backgroundSize: '32px 32px'}} />
         <div
           className={cn('relative z-10 flex flex-1 items-center justify-center p-6 transition-colors lg:p-12', isDragging && 'bg-blue-500/10')}
@@ -334,7 +334,7 @@ export function UploadView({health, healthError, analysisError, onAnalyze, onRef
 
             {(fileError || analysisError) && <div role="alert" className="mt-5 flex max-w-md items-start gap-2 rounded-md border border-red-500/20 bg-red-500/10 p-3 text-xs text-red-300"><AlertTriangle className="h-4 w-4 shrink-0" /><span>{fileError ?? analysisError}</span></div>}
             {healthError && <div role="alert" className="mt-5 flex max-w-md items-center gap-2 rounded-md border border-amber-500/20 bg-amber-500/10 p-3 text-xs text-amber-200"><AlertTriangle className="h-4 w-4 shrink-0" /><span>{healthError || 'Inference API unavailable.'}</span><button type="button" className="ml-auto" title="Retry API connection" aria-label="Retry API connection" onClick={onRefreshHealth}><RefreshCw className="h-4 w-4" /></button></div>}
-            {health && !health.ready && <div role="alert" className="mt-5 max-w-md rounded-md border border-amber-500/20 bg-amber-500/10 p-3 text-center font-mono text-[10px] text-amber-200">{health.status === 'invalid_checkpoint' ? 'Installed checkpoint failed validation. Replace it with a version-2 inference artifact.' : health.status === 'configuration_error' ? (health.detail ?? 'Server runtime configuration is invalid or incomplete.') : 'Install outputs_v2/checkpoints/best_iou.pt to enable inference.'}</div>}
+            {health && !health.ready && <div role="alert" className="mt-5 max-w-md rounded-md border border-amber-500/20 bg-amber-500/10 p-3 text-center font-mono text-[10px] text-amber-200">{health.status === 'invalid_checkpoint' ? 'Installed checkpoint failed validation. Replace it with a verified Attn-Dist-Net checkpoint artifact.' : health.status === 'configuration_error' ? (health.detail ?? 'Server runtime configuration is invalid or incomplete.') : 'Install outputs_v5_hover/checkpoints/best_calibrated.pt (or set ATTNDIST_CHECKPOINT) to enable inference.'}</div>}
             {file && health?.ready && validationMessages.length > 0 && <div role="status" className="mt-5 flex max-w-md items-start gap-2 rounded-md border border-amber-500/20 bg-amber-500/10 p-3 text-xs text-amber-200"><AlertTriangle className="h-4 w-4 shrink-0" /><span>{validationMessages.join(' ')}</span></div>}
 
             <motion.button

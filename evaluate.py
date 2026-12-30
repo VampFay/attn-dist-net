@@ -9,6 +9,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal, cast
 
 import numpy as np
 
@@ -66,6 +67,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("--output", type=Path, default=Path("outputs_v2/evaluation"))
     parser.add_argument("--tta", action="store_true")
+    parser.add_argument(
+        "--tta-mode",
+        choices=["none", "flip4", "d4"],
+        default=None,
+        help="Explicit TTA mode ('none', 'flip4', or 8-view 'd4'); overrides --tta when set",
+    )
     parser.add_argument("--limit", type=int, help="Optional smoke-test limit")
     parser.add_argument("--mask-threshold", type=float)
     parser.add_argument("--peak-threshold", type=float)
@@ -86,6 +93,7 @@ def postprocess_prediction_maps(
     from src.inference import (
         PostprocessConfig,
         assign_instance_types,
+        filter_instances_by_class_min_size,
         postprocess_hover_instances,
         postprocess_instances,
     )
@@ -100,12 +108,19 @@ def postprocess_prediction_maps(
             postprocessing.min_size,
             postprocessing.gaussian_sigma,
             postprocessing.peak_window_size,
+            boundary_weight=postprocessing.boundary_weight,
+            fill_holes=postprocessing.fill_holes,
+            fixed_sobel_scale=postprocessing.fixed_sobel_scale,
         )
         pred_types = (
             assign_instance_types(pred_instances, maps["type_probs"])
             if "type_probs" in maps
             else None
         )
+        if pred_types is not None and postprocessing.class_min_sizes is not None:
+            pred_instances, pred_types = filter_instances_by_class_min_size(
+                pred_instances, pred_types, postprocessing.class_min_sizes
+            )
         return pred_instances, pred_types
     pred_instances = postprocess_instances(
         maps["mask"],
@@ -132,6 +147,7 @@ def main() -> None:
     from src.config import Config, select_device
     from src.inference import AttnDistInference, PostprocessConfig
     from src.training.data import official_fold_split
+
     config = Config()
     images = np.load(config.data_dir / "images.npy", mmap_mode="r")
     instances = np.load(config.data_dir / "instances.npy", mmap_mode="r")
@@ -160,7 +176,16 @@ def main() -> None:
         peak_window_size=engine.postprocess.peak_window_size
         if args.peak_window_size is None
         else args.peak_window_size,
+        boundary_weight=engine.postprocess.boundary_weight,
+        fill_holes=engine.postprocess.fill_holes,
+        fixed_sobel_scale=engine.postprocess.fixed_sobel_scale,
+        class_min_sizes=engine.postprocess.class_min_sizes,
     )
+    tta_mode = cast(
+        Literal["none", "flip4", "d4"] | None,
+        args.tta_mode,
+    )
+    effective_tta = tta_mode if tta_mode is not None else ("flip4" if args.tta else "none")
     rows: list[dict[str, float | int | None]] = []
     truth_maps: list[np.ndarray] = []
     pred_maps: list[np.ndarray] = []
@@ -172,6 +197,7 @@ def main() -> None:
         maps_batch = engine.predict_maps_batch(
             [images[int(index)] for index in chunk_ids],
             use_tta=args.tta,
+            tta_mode=tta_mode,
             batch_size=args.batch_size,
         )
         for index, maps in zip(chunk_ids, maps_batch, strict=True):
@@ -216,7 +242,8 @@ def main() -> None:
         },
         "settings": {
             "model_type": "hover" if engine.is_hover_model else "distance",
-            "tta": args.tta,
+            "tta": effective_tta != "none",
+            "tta_mode": effective_tta,
             **postprocessing.as_dict(),
         },
         "runtime": {

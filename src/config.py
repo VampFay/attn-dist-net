@@ -51,16 +51,21 @@ class Config:
     warmup_epochs: int = 0
     decoder_lr_multiplier: float = 1.0
     ema_decay: float = 0.0
-    selection_metric: Literal["iou", "pq"] = "iou"
+    selection_metric: Literal["iou", "pq", "mpq", "combined"] = "iou"
     weighted_sampling: bool = False
     pathology_aug: bool = False
     num_classes: int = 5
     hv_loss_weight: float = 1.0
     msge_loss_weight: float = 1.0
     type_loss_weight: float = 1.0
+    class_weighted_type_loss: bool = False
     grad_accum_steps: int = 1
     amp: bool = False
     val_pq_every: int = 1
+    val_pq_start_epoch: int = 0
+    encoder_freeze_epochs: int = 0
+    channels_last: bool = False
+    log_every_n_steps: int = 20
     mps_memory_fraction: float = 0.0
     thermal_guard: bool = True
     prevent_sleep: bool = True
@@ -95,12 +100,16 @@ class Config:
             raise ValueError("Decoder LR multiplier must be positive")
         if not 0.0 <= self.ema_decay < 1.0:
             raise ValueError("EMA decay must be in the interval [0, 1)")
-        if self.selection_metric not in {"iou", "pq"}:
-            raise ValueError("Selection metric must be 'iou' or 'pq'")
+        if self.selection_metric not in {"iou", "pq", "mpq", "combined"}:
+            raise ValueError("Selection metric must be 'iou', 'pq', 'mpq', or 'combined'")
         if self.num_classes < 1:
             raise ValueError("num_classes must be positive")
-        if self.grad_accum_steps < 1 or self.val_pq_every < 1:
-            raise ValueError("grad_accum_steps and val_pq_every must be positive")
+        if self.grad_accum_steps < 1 or self.val_pq_every < 1 or self.log_every_n_steps < 1:
+            raise ValueError(
+                "grad_accum_steps, val_pq_every, and log_every_n_steps must be positive"
+            )
+        if self.val_pq_start_epoch < 0 or self.encoder_freeze_epochs < 0:
+            raise ValueError("val_pq_start_epoch and encoder_freeze_epochs must be non-negative")
         if not 0.0 <= self.mps_memory_fraction <= 1.0:
             raise ValueError("mps_memory_fraction must be in the interval [0, 1]")
 

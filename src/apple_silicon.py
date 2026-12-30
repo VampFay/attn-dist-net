@@ -169,7 +169,7 @@ def empty_mps_cache(device: torch.device) -> None:
 
 @contextmanager
 def prevent_idle_sleep(enabled: bool, device: torch.device) -> Iterator[None]:
-    """Prevent macOS idle system sleep while still letting the display power down."""
+    """Prevent macOS idle/display sleep and App Nap downclocking during MPS training."""
     if not enabled or device.type != "mps" or platform.system() != "Darwin":
         yield
         return
@@ -180,7 +180,7 @@ def prevent_idle_sleep(enabled: bool, device: torch.device) -> Iterator[None]:
     proc: subprocess.Popen[bytes] | None = None
     try:
         proc = subprocess.Popen(
-            [caffeinate, "-i", "-w", str(os.getpid())],
+            [caffeinate, "-dimsu", "-w", str(os.getpid())],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )

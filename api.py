@@ -56,6 +56,10 @@ MAX_MULTIPART_OVERHEAD_BYTES = read_integer_setting(
     "ATTNDIST_MAX_MULTIPART_OVERHEAD_BYTES", 256 * 1024, 0
 )
 CHECKPOINT_CANDIDATES = (
+    Path("outputs_v5_hover/checkpoints/best_calibrated.pt"),
+    Path("outputs_v5_hover/checkpoints/best_pq.pt"),
+    Path("outputs_v4_hover/checkpoints/best_calibrated.pt"),
+    Path("outputs_v4_hover/checkpoints/best_pq.pt"),
     Path("outputs_v3_hover/checkpoints/best_pq.pt"),
     Path("outputs_v2/checkpoints/best_iou_calibrated.pt"),
     Path("outputs_v2/checkpoints/best_iou.pt"),
@@ -129,8 +133,9 @@ class SecurityHeadersMiddleware:
                 elif path != "/docs":
                     headers["Content-Security-Policy"] = (
                         "default-src 'self'; script-src 'self'; "
-                        "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
-                        "font-src 'self'; connect-src 'self'; object-src 'none'; "
+                        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+                        "img-src 'self' data:; font-src 'self' https://fonts.gstatic.com; "
+                        "connect-src 'self'; object-src 'none'; "
                         "base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
                     )
                 if scope.get("scheme") == "https":
